@@ -6235,7 +6235,7 @@ app.post("/api/request-label", async (req, res) => {
  *
  * Returns { skipped } when the label is for us and goes nowhere.
  */
-async function labelDestination(record) {
+async function labelDestination(record, { skipOrderChannel = false } = {}) {
   const fields = record.fields || {};
 
   /*
@@ -6255,7 +6255,7 @@ async function labelDestination(record) {
   const claimedChannelId = asText(fields["Claimed Channel ID"]);
   const wtbChannelId = asText(fields["WTB Created Channel ID"]);
 
-  const targetChannelId = claimedChannelId || wtbChannelId;
+  const targetChannelId = skipOrderChannel ? "" : claimedChannelId || wtbChannelId;
 
   if (targetChannelId) {
     return { channelId: targetChannelId, discordUserId: "", storeSeller: false, markLabelOk: true };
@@ -6530,6 +6530,27 @@ async function postToLabelDestination(destination, { embed, components = [] }, o
   return destination.channelId ? "channel" : "dm";
 }
 
+/*
+ * A cancel message that must reach the consignor. The order's own channel
+ * (the claim or WTB channel) can be gone by the time an order is cancelled -
+ * ORD-031106 (11-11-2026) could not be posted there, and Jiri was never
+ * told. Then it goes to the seller himself: his Labels Channel, or a DM.
+ */
+async function postCancelMessage(record, destination, message, orderId) {
+  try {
+    return await postToLabelDestination(destination, message, orderId);
+  } catch (error) {
+    if (!destination.channelId || destination.storeSeller) throw error;
+
+    const seller = await labelDestination(record, { skipOrderChannel: true }).catch(() => null);
+    if (!seller || seller.skipped || (!seller.channelId && !seller.discordUserId)) throw error;
+
+    console.warn(`Cancel message for ${orderId} could not go to channel ${destination.channelId} (${error.message}); sending it to the seller instead.`);
+    const via = await postToLabelDestination(seller, message, orderId);
+    return `${via} (order channel failed: ${error.message.slice(0, 120)})`;
+  }
+}
+
 app.post("/send-label-void-to-channel", async (req, res) => {
   try {
     if (!serviceCallAllowed(req)) return res.status(401).json({ error: "Not allowed" });
@@ -6551,7 +6572,7 @@ app.post("/send-label-void-to-channel", async (req, res) => {
       return res.json({ ok: true, told: false, skipped: destination.skipped, sendcloud });
     }
 
-    const via = await postToLabelDestination(destination, {
+    const via = await postCancelMessage(record, destination, {
       embed: {
         title: "🚫 PLEASE DON’T SHIP YET",
         color: 0xe74c3c,
@@ -6647,7 +6668,7 @@ app.post("/api/internal/order-decision", async (req, res) => {
       return res.json({ ok: true, told: false, skipped: destination.skipped, sendcloud, label });
     }
 
-    const via = await postToLabelDestination(destination, message, orderId);
+    const via = await postCancelMessage(record, destination, message, orderId);
 
     return res.json({ ok: true, told: true, via, sendcloud, label });
   } catch (error) {
