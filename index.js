@@ -204,6 +204,25 @@ function splitStreetAndHouseNumber(addressLine1, addressLine2 = "") {
     };
   }
 
+  /*
+   * 1c. A floor written apart from the number: "Utrechtsestraat 70 -1",
+   *     "Kerkstraat 12 - 2", "Prinsengracht 300- H".
+   *
+   *     Amsterdam writes the floor after a dash, and rule 2 only reads it
+   *     when it is glued on ("70-1"). With a space before the dash nothing
+   *     matched and ORD-032175 (bol, 11-11-2026) got no label; with spaces
+   *     on both sides rule 2 read the floor as the house number. So this
+   *     runs first, and glues it back on.
+   */
+  match = line1.match(/^(.*\S)\s+(\d+[a-zA-Z]?)\s*-\s*([a-zA-Z0-9]{1,4})$/);
+  if (match && /\s-|-\s/.test(line1.slice(match[1].length))) {
+    return {
+      street: asText(match[1]),
+      houseNumber: `${asText(match[2])}-${asText(match[3])}`,
+      usedAddress2AsHouseNumber: false
+    };
+  }
+
   // 2. Standard format: "Kalverstraat 12", "Dorpsweg 15A", "Street 84-1"
   match = line1.match(/^(.*\S)\s+(\d+[a-zA-Z0-9\-\/]*)$/);
   if (match) {
