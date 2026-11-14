@@ -38,6 +38,7 @@ const {
   SENDCLOUD_SECRET_KEY,
   SENDCLOUD_PARCELS_URL = "https://panel.sendcloud.sc/api/v2/parcels",
   SENDCLOUD_SHIPPING_METHODS_URL = "https://panel.sendcloud.sc/api/v2/shipping_methods",
+  SENDCLOUD_SERVICE_POINTS_URL = "https://servicepoints.sendcloud.sc/api/v2/service-points",
   /*
     The sender a marketplace label is made out to.
 
@@ -551,6 +552,226 @@ async function pickCarrierAndMethod({ orderId, fromCountry, toCountry, weightKg,
 }
 
 /*
+ * A store order where the shopper chose a pick-up point instead of the door.
+ *
+ * The store sells it as its own shipping rate ("UPS Access Point" at UNION),
+ * so the rate's title on the order is what says so. Everything else about
+ * the order looks like home delivery: the shipping address is still the
+ * shopper's own, which is exactly what Sendcloud wants next to the point.
+ */
+const UPS_ACCESS_POINT_METHOD = "UPS Standard to Access Point";
+const PICKUP_RATE = /access\s*point|service\s*point|pick-?\s*up\s*point|afhaalpunt/i;
+
+function wantsServicePoint(shopifyOrder) {
+  return (shopifyOrder?.shipping_lines || []).some((line) =>
+    PICKUP_RATE.test(`${asText(line.title)} ${asText(line.code)}`)
+  );
+}
+
+/*
+ * The point the shopper picked, if the store's checkout wrote it down.
+ *
+ * Sendcloud's picker on the thank-you page keeps the choice on the order,
+ * as a note attribute or a metafield - which of the two, and under which
+ * key, is not documented anywhere we could find. So both are read, only
+ * keys that say "service point" count, and whatever number comes out is
+ * checked against Sendcloud before it is trusted: a stray number from some
+ * other app must not send a parcel to a shop in the wrong town.
+ */
+function servicePointIdFromValue(value) {
+  const text = asText(typeof value === "string" ? value : JSON.stringify(value ?? ""));
+
+  if (/^\d+$/.test(text)) return text;
+
+  try {
+    const parsed = JSON.parse(text);
+    const id = parsed?.id ?? parsed?.service_point_id ?? parsed?.servicePointId ?? parsed?.service_point?.id;
+
+    if (/^\d+$/.test(asText(id))) return asText(id);
+  } catch (_) {
+    // not JSON - fall through to the loose read
+  }
+
+  const loose = /"?(?:service_?point_?)?id"?\s*[:=]\s*"?(\d+)/i.exec(text);
+
+  return loose ? loose[1] : null;
+}
+
+async function readChosenServicePointId({ shopDomain, accessToken, shopifyOrder }) {
+  const isPointKey = (key) => /service.?point|servicepoint/i.test(asText(key));
+
+  for (const attribute of shopifyOrder?.note_attributes || []) {
+    if (!isPointKey(attribute?.name)) continue;
+
+    const id = servicePointIdFromValue(attribute.value);
+
+    if (id) return { id, source: `note attribute "${attribute.name}"` };
+  }
+
+  const res = await fetch(
+    `https://${shopDomain}/admin/api/2024-01/orders/${shopifyOrder.id}/metafields.json`,
+    { headers: { "X-Shopify-Access-Token": accessToken } }
+  ).catch(() => null);
+
+  const body = res && res.ok ? await res.json().catch(() => ({})) : {};
+
+  for (const metafield of body?.metafields || []) {
+    if (!isPointKey(`${metafield.namespace}.${metafield.key}`)) continue;
+
+    const id = servicePointIdFromValue(metafield.value);
+
+    if (id) return { id, source: `metafield ${metafield.namespace}.${metafield.key}` };
+  }
+
+  return null;
+}
+
+async function sendcloudServicePoints(path, params = null) {
+  const query = params ? `?${new URLSearchParams(params)}` : "";
+
+  const res = await fetch(`${SENDCLOUD_SERVICE_POINTS_URL}${path}${query}`, {
+    headers: {
+      Authorization: buildBasicAuthHeader(SENDCLOUD_PUBLIC_KEY, SENDCLOUD_SECRET_KEY)
+    }
+  });
+
+  const body = await res.json().catch(() => null);
+
+  if (!res.ok) {
+    throw new Error(`Sendcloud service points ${path || "search"} failed: ${res.status} ${JSON.stringify(body)}`);
+  }
+
+  return body;
+}
+
+/*
+ * Which point the parcel goes to, or null for the door.
+ *
+ * The shopper's own pick first. When the order does not carry one we can
+ * read - the picker skipped, or written somewhere we do not look - the UPS
+ * point nearest to their address: they asked not to have it at the door,
+ * and the nearest point is what any courier would offer them. Only when
+ * Sendcloud knows no point at all does it go home, and the response says so.
+ */
+async function resolveServicePoint({ orderId, shopDomain, accessToken, shopifyOrder, customerAddress }) {
+  if (!wantsServicePoint(shopifyOrder)) return null;
+
+  const chosen = await readChosenServicePointId({ shopDomain, accessToken, shopifyOrder }).catch((error) => {
+    console.warn(`${orderId}: could not read the chosen pick-up point:`, error.message);
+    return null;
+  });
+
+  if (chosen) {
+    const point = await sendcloudServicePoints(`/${chosen.id}`).catch((error) => {
+      console.warn(`${orderId}: pick-up point ${chosen.id} from ${chosen.source} not found:`, error.message);
+      return null;
+    });
+
+    if (point && /ups/i.test(asText(point.carrier))) {
+      return { point, how: `chosen by the shopper (${chosen.source})` };
+    }
+
+    if (point) {
+      console.warn(`${orderId}: pick-up point ${chosen.id} is ${point.carrier}, not UPS - looking for the nearest UPS one`);
+    }
+  }
+
+  const nearby = await sendcloudServicePoints("", {
+    country: customerAddress.country,
+    carrier: "ups",
+    postal_code: customerAddress.postalCode,
+    house_number: customerAddress.houseNumber,
+    address: `${customerAddress.address1} ${customerAddress.houseNumber}`.trim(),
+    city: customerAddress.city,
+    radius: "5000"
+  }).catch((error) => {
+    console.warn(`${orderId}: no pick-up point search:`, error.message);
+    return [];
+  });
+
+  const nearest = (Array.isArray(nearby) ? nearby : [])
+    .filter((point) => /ups/i.test(asText(point.carrier)))
+    .sort((a, b) => Number(a.distance ?? Infinity) - Number(b.distance ?? Infinity))[0];
+
+  if (nearest) {
+    return { point: nearest, how: "nearest UPS point to the shopper - no chosen point on the order" };
+  }
+
+  return { point: null, how: "pick-up point asked for, but Sendcloud found none - shipped to the door" };
+}
+
+/*
+ * Courier, method and pick-up point for a store order.
+ *
+ * A pick-up point is a UPS Access Point whatever the consignor's country:
+ * only UPS delivers to one, and UPS collects everywhere we have consignors.
+ * Should the access point service not be on offer to that country, the
+ * parcel goes to the door like any other rather than not at all.
+ */
+async function pickStoreShipping({ orderId, fromCountry, customerAddress, weightKg, shopDomain, accessToken, shopifyOrder }) {
+  const servicePoint = await resolveServicePoint({
+    orderId,
+    shopDomain,
+    accessToken,
+    shopifyOrder,
+    customerAddress
+  });
+
+  if (servicePoint?.point) {
+    const method = await findSendcloudShippingMethod({
+      carrier: "UPS",
+      service: UPS_ACCESS_POINT_METHOD,
+      toCountry: customerAddress.country,
+      weightKg
+    }).catch((error) => {
+      console.warn(`${orderId}: no "${UPS_ACCESS_POINT_METHOD}" - shipping to the door:`, error.message);
+      return null;
+    });
+
+    if (method) {
+      const point = servicePoint.point;
+
+      console.log(
+        `${orderId}: from ${fromCountry || "?"} -> UPS "${method.name}" (#${method.id}) to point ${point.id} ` +
+          `${asText(point.name)}, ${asText(point.city)} - ${servicePoint.how}`
+      );
+
+      return { carrier: "UPS", method, servicePoint };
+    }
+
+    servicePoint.how = `pick-up point found, but no "${UPS_ACCESS_POINT_METHOD}" to ${customerAddress.country} - shipped to the door`;
+  }
+
+  if (servicePoint) console.warn(`${orderId}: ${servicePoint.how}`);
+
+  const { carrier, method } = await pickCarrierAndMethod({
+    orderId,
+    fromCountry,
+    toCountry: customerAddress.country,
+    weightKg
+  });
+
+  return { carrier, method, servicePoint: servicePoint ? { ...servicePoint, point: null } : null };
+}
+
+function describeServicePoint(servicePoint) {
+  if (!servicePoint) return null;
+
+  const point = servicePoint.point;
+
+  return {
+    how: servicePoint.how,
+    point: point
+      ? {
+          id: point.id,
+          name: asText(point.name),
+          address: `${asText(point.street)} ${asText(point.house_number)}, ${asText(point.postal_code)} ${asText(point.city)}`.trim()
+        }
+      : null
+  };
+}
+
+/*
  * Which Sendcloud method each courier means, by name.
  *
  * One service per courier, and deliberately not the cheapest one on offer:
@@ -589,9 +810,12 @@ async function findSendcloudShippingMethod({
   carrier,
   toCountry,
   senderAddressId,
-  weightKg = Number(SENDCLOUD_MARKETPLACE_WEIGHT_KG)
+  weightKg = Number(SENDCLOUD_MARKETPLACE_WEIGHT_KG),
+  // A named service other than the courier's plain one, e.g. delivery to
+  // a UPS Access Point. Matched exactly like the plain one.
+  service = null
 }) {
-  const wantedName = MARKETPLACE_METHOD_BY_CARRIER[carrier];
+  const wantedName = service || MARKETPLACE_METHOD_BY_CARRIER[carrier];
 
   if (!wantedName) throw new Error(`No Sendcloud method configured for ${carrier}`);
 
@@ -719,7 +943,10 @@ async function createSendcloudLabel({
   contractId = null,
   // { length, width, height } in cm, all three or none: Sendcloud and the
   // carrier work out the volumetric weight from them.
-  dimensionsCm = null
+  dimensionsCm = null,
+  // Sendcloud's id of the pick-up point the parcel goes to instead of the
+  // door. Only with a method that delivers to one.
+  servicePointId = null
 }) {
   const payload = {
     parcel: {
@@ -744,6 +971,7 @@ async function createSendcloudLabel({
       // Only when asked for: which carrier contract pays, e.g. Sendcloud's
       // own rates instead of ours while our UPS contract is blocked.
       ...(contractId ? { contract: Number(contractId) } : {}),
+      ...(servicePointId ? { to_service_point: Number(servicePointId) } : {}),
       weight: weightKg ? String(weightKg) : "0.5",
       ...(dimensionsCm ? { length: String(dimensionsCm.length), width: String(dimensionsCm.width), height: String(dimensionsCm.height) } : {}),
       order_number: buildSendcloudOrderNumber(
@@ -3801,11 +4029,14 @@ app.post("/api/receive-parcel", async (req, res) => {
         FIXED - this read Outbound Shipping Codes, which only has NL, BE and
         DE: a shopper anywhere else got no label.
       */
-      const { carrier, method } = await pickCarrierAndMethod({
+      const { carrier, method, servicePoint } = await pickStoreShipping({
         orderId,
         fromCountry: "NL",
-        toCountry: customerAddress.country,
-        weightKg: Number(SENDCLOUD_MARKETPLACE_WEIGHT_KG)
+        customerAddress,
+        weightKg: Number(SENDCLOUD_MARKETPLACE_WEIGHT_KG),
+        shopDomain,
+        accessToken,
+        shopifyOrder
       });
 
       const sendcloud = await createSendcloudLabel({
@@ -3814,7 +4045,8 @@ app.post("/api/receive-parcel", async (req, res) => {
         orderId,
         storeName,
         shopifyOrderNumber,
-        weightKg: SENDCLOUD_MARKETPLACE_WEIGHT_KG
+        weightKg: SENDCLOUD_MARKETPLACE_WEIGHT_KG,
+        servicePointId: servicePoint?.point?.id || null
       });
 
       const labelPdfBuffer = await fetchBuffer(sendcloud.labelUrl, {
@@ -6101,11 +6333,15 @@ app.post("/api/request-label", async (req, res) => {
     const sellerCountryCode = await getSellerCountryCodeFromOrderFields(orderFields);
     const storeParcelWeightKg = (Number(SENDCLOUD_MARKETPLACE_WEIGHT_KG) * storeParcel.length).toFixed(2);
 
-    const { carrier, method } = await pickCarrierAndMethod({
+    // A shopper who chose a pick-up point gets it, on UPS - see pickStoreShipping.
+    const { carrier, method, servicePoint } = await pickStoreShipping({
       orderId,
       fromCountry: sellerCountryCode,
-      toCountry: customerAddress.country,
-      weightKg: Number(storeParcelWeightKg)
+      customerAddress,
+      weightKg: Number(storeParcelWeightKg),
+      shopDomain,
+      accessToken,
+      shopifyOrder
     });
 
     if (req.body?.dry === true) {
@@ -6120,6 +6356,9 @@ app.post("/api/request-label", async (req, res) => {
         parcel: storeParcelItems,
         weightKg: storeParcelWeightKg,
         shipTo: customerAddress.country,
+        servicePoint: describeServicePoint(servicePoint),
+        shopifyShipping: (shopifyOrder.shipping_lines || []).map((line) => asText(line.title)),
+        shopifyNoteAttributes: shopifyOrder.note_attributes || [],
         shopifyFulfillmentMode: asText(merchantFields["Shopify Fulfillment Mode"]) || "None"
       });
     }
@@ -6131,7 +6370,8 @@ app.post("/api/request-label", async (req, res) => {
       storeName,
       shopifyOrderNumber,
       weightKg: storeParcelWeightKg,
-      contractId: /^\d+$/.test(asText(req.body?.contract_id)) ? asText(req.body.contract_id) : null
+      contractId: /^\d+$/.test(asText(req.body?.contract_id)) ? asText(req.body.contract_id) : null,
+      servicePointId: servicePoint?.point?.id || null
     });
 
     const labelPdfBuffer = await fetchBuffer(sendcloud.labelUrl, {
@@ -6216,6 +6456,7 @@ app.post("/api/request-label", async (req, res) => {
           : `Label created for ${orderId}`,
       parcel: storeParcelItems.map((item) => item.orderId),
       carrier,
+      servicePoint: describeServicePoint(servicePoint),
       shopify: shopifyFulfillment
     });
   } catch (error) {
