@@ -2066,7 +2066,10 @@ async function findManualStockOrderMatch({ sellerId, sellerRecordId, sku, size }
         "Linked Seller ID",
         "Claimed Seller ID",
         "Shipping Label",
-        "Tracking Number"
+        "Tracking Number",
+        // Decides which road the label takes below: a marketplace hands us
+        // one, a store has to be asked for it.
+        "Marketplace"
       ],
       filterByFormula: `AND(
         ARRAYJOIN({Linked Inventory Unit}) != '',
@@ -2089,6 +2092,44 @@ async function findManualStockOrderMatch({ sellerId, sellerRecordId, sku, size }
 async function sendLabelRequestForUnfulfilledOrder(orderRecord) {
   const orderFields = orderRecord.fields || {};
   const orderId = asText(orderFields["Order ID"]) || orderRecord.id;
+
+  /*
+   * A marketplace sale has its label waiting at the marketplace.
+   *
+   * Everything below asks a store for one, through its Discord channel. For
+   * a Woovin, SneakerAsk or Hypeneedz order there is no store to ask: the
+   * label exists the moment the pair is ours, and posting a request puts a
+   * question in a channel that nobody will ever answer.
+   *
+   * The parcel scan next door already knew this - it calls the portal's
+   * label-after-arrival, which fetches the marketplace's own label, stores
+   * it and moves the order to Ready to Ship. Manual receiving is the same
+   * arrival, typed in instead of scanned, so it takes the same road.
+   *
+   * This is how a dropshipped pair reaches the buyer: bought at GOAT or
+   * StockX against a marketplace sale, received here by Seller + SKU + size,
+   * and packed under the marketplace's label.
+   */
+  if (asText(orderFields["Marketplace"])) {
+    const fetched = await callPortal("/api/internal/marketplace/label-after-arrival", {
+      order_record_id: orderRecord.id
+    });
+
+    if (fetched?.ok === false) {
+      throw new Error(
+        `The ${asText(orderFields["Marketplace"])} label for ${orderId} could not be fetched: ` +
+          `${fetched.error || fetched.details || "unknown reason"}`
+      );
+    }
+
+    return {
+      order_id: orderId,
+      shopify_order_number: asText(orderFields["Shopify Order Number"]),
+      sku: asText(orderFields["SKU"]),
+      size: asText(orderFields["Size"]),
+      marketplace_label: true
+    };
+  }
 
   const clientId = first(orderFields["Client"]);
   if (!clientId) {
