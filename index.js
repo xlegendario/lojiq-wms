@@ -142,6 +142,44 @@ async function getSellerCodeFromRecordId(sellerRecordId) {
   return sellerCode;
 }
 
+/*
+ * The other way round: a seller's record from his code.
+ *
+ * Only our own seller is looked up this way, so the answer is cached for the
+ * life of the process - the record does not move. An empty answer means the
+ * code is not in Sellers Database, and the caller decides what that means
+ * rather than getting an exception from here.
+ */
+const sellerRecordIdCache = new Map();
+
+async function sellerRecordIdForCode(sellerCode) {
+  const code = asText(sellerCode).toUpperCase();
+
+  if (!code) return "";
+
+  if (sellerRecordIdCache.has(code)) {
+    return sellerRecordIdCache.get(code);
+  }
+
+  const [record] = await airtable(AIRTABLE_SELLERS_TABLE)
+    .select({
+      filterByFormula: `UPPER(TRIM({Seller ID} & '')) = '${escapeFormulaValue(code)}'`,
+      fields: ["Seller ID"],
+      maxRecords: 1
+    })
+    .firstPage()
+    .catch((error) => {
+      console.error(`Seller ${code} could not be looked up:`, error.message);
+      return [];
+    });
+
+  const recordId = record?.id || "";
+
+  if (recordId) sellerRecordIdCache.set(code, recordId);
+
+  return recordId;
+}
+
 function escapeFormulaValue(value) {
   return asText(value).replace(/'/g, "\\'");
 }
@@ -1499,7 +1537,28 @@ function parseTrackingNumbers(value) {
 }
 
 // 👇 PASTE HERE
+/*
+ * Our own pair, said by the unit itself.
+ *
+ * The lists below answer "does this seller's stock live here?", which is a
+ * property of the seller and gets a pair of a seller who also consigns
+ * wrong. "Own Stock?" is set on the unit the moment the pair becomes ours -
+ * bought outright, taken off a partner's shelf, or a consignor's pair that
+ * came back from a buyer and that we keep - and it stays right whatever the
+ * Seller ID on it says, because that field is the origin and nothing more.
+ *
+ * It is checked before the lists, and the lists stay as the fallback for
+ * units made before the field existed.
+ */
+function isOwnStockUnit(inventoryRecord) {
+  return inventoryRecord?.fields?.["Own Stock?"] === true;
+}
+
 function isWarehouseItemFast(inventoryRecord, sellerCodeById) {
+  if (isOwnStockUnit(inventoryRecord)) {
+    return true;
+  }
+
   const itemId = asText(inventoryRecord.fields["Item ID"]).toUpperCase();
 
   if (
@@ -1545,6 +1604,10 @@ function arrivedAtWarehouse(orderRecord) {
 }
 
 async function isWarehouseItem(inventoryRecord) {
+  if (isOwnStockUnit(inventoryRecord)) {
+    return true;
+  }
+
   const itemId = asText(inventoryRecord?.fields["Item ID"]).toUpperCase();
 
   const sellerRecordIds = Array.isArray(inventoryRecord?.fields["Seller ID"])
@@ -3398,7 +3461,12 @@ app.post("/api/submit-direct-intake", async (req, res) => {
           "Source": "Regular",
           "Verification Status": "Verified",
           "Payment Status": "To Pay",
-          "Availability Status": "Available"
+          "Availability Status": "Available",
+
+          // Bought outright and on our shelf from this moment: the seller on
+          // the unit is where it came from, not someone who still ships it
+          // or gets paid for it twice. See isOwnStockUnit.
+          "Own Stock?": true
         };
 
         if (line.gtin) fields["Product GTIN"] = line.gtin;
@@ -6554,11 +6622,31 @@ async function labelDestination(record, { skipOrderChannel = false } = {}) {
   const inventoryRecord = await airtable(AIRTABLE_INVENTORY_UNITS_TABLE)
     .find(linkedInventoryUnitIds[0]);
 
-  const sellerRecordId = Array.isArray(inventoryRecord.fields["Seller ID"])
-    ? inventoryRecord.fields["Seller ID"][0]
-    : "";
+  /*
+   * Our own pair: the label is ours, so it goes to our own labels channel.
+   *
+   * The Seller ID on such a unit is where we once bought the pair, not
+   * somebody who still has to post it. Reading it as a destination is how
+   * KicksbyMattie (SE-00879) was handed four Woovin labels in November 2026
+   * for pairs that were on our own shelf, and posted two of them
+   * (ORD-033734, ORD-033784). Our own seller record carries a Labels
+   * Channel ID like any consignor's, so we read our own deals exactly the
+   * way they read theirs; with no channel and no DM on it the label simply
+   * waits in Pack & Ship.
+   */
+  const ownSellerCode = (process.env.KC_OWN_SELLER_ID || "SE-00001").trim().toUpperCase();
+
+  const sellerRecordId = isOwnStockUnit(inventoryRecord)
+    ? await sellerRecordIdForCode(ownSellerCode)
+    : Array.isArray(inventoryRecord.fields["Seller ID"])
+      ? inventoryRecord.fields["Seller ID"][0]
+      : "";
 
   if (!sellerRecordId) {
+    if (isOwnStockUnit(inventoryRecord)) {
+      return { skipped: `own stock, ${ownSellerCode} is not in Sellers Database` };
+    }
+
     throw new Error("No seller linked to inventory unit");
   }
 
@@ -6572,6 +6660,10 @@ async function labelDestination(record, { skipOrderChannel = false } = {}) {
     // StockX, GOAT: stock that lives here, so nobody to post it to.
     if (MANUAL_STOCK_SELLER_CODES.includes(sellerCode)) {
       return { skipped: `${sellerCode} ships from the warehouse` };
+    }
+
+    if (isOwnStockUnit(inventoryRecord)) {
+      return { skipped: "own stock, ships from the warehouse" };
     }
 
     throw new Error("No channel ID found and seller has no Labels Channel ID or Discord ID");
