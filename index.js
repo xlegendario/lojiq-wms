@@ -6291,6 +6291,38 @@ app.post("/api/request-label", async (req, res) => {
     */
     const isBolOrder = asText(orderFields["Marketplace"]).toLowerCase() === "bol";
 
+    /*
+      The other marketplaces, claimed as a quick deal or a want-to-buy deal.
+
+      Woovin, SneakerAsk, Hypeneedz, Shade Studios and Nordic Sneakers each
+      have their own label, and the portal is what knows how to get it -
+      Woovin's sits behind a token only the consignment service holds, and a
+      claimer outside DPD has to send the pair to us first. Below this line
+      they fell through to the store path, found a marketplace "merchant"
+      with no label channel and failed, so the claimer pressed Request Label
+      and got nothing. ORD-034481 (Woovin, claimed from France).
+
+      Handed to the same function the consignor's own Request Label runs, so
+      a claimed deal ends exactly where an unclaimed one would. The label
+      lands in the claim channel: the WMS delivers to "Claimed Channel ID"
+      first.
+    */
+    const marketplace = asText(orderFields["Marketplace"]);
+
+    if (source !== "marketplace" && marketplace && !isBolOrder) {
+      const result = await callPortal(
+        "/api/consignment/request-label",
+        { order_record_id: orderRecord.id },
+        { timeoutMs: 90000 }
+      );
+
+      return res.status(200).json({
+        ok: true,
+        ...result,
+        message: `Label requested for ${orderId}. It will be posted in this channel.`
+      });
+    }
+
     if (source === "marketplace" || isBolOrder) {
       return res.status(200).json(
         await createMarketplaceLabel({
