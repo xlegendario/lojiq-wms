@@ -2387,7 +2387,10 @@ async function sendLabelRequestForUnfulfilledOrder(orderRecord) {
   // it now, the same as the parcel scan does.
   if (merchantFields["Labels On Contract?"]) {
     try {
-      const { carrier } = await createContractStoreLabel({ orderRecord, merchantFields });
+      // The manual-receive match reads a handful of fields; the label needs
+      // the Shopify ids, so the whole order is read again here.
+      const fullOrderRecord = await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).find(orderRecord.id);
+      const { carrier } = await createContractStoreLabel({ orderRecord: fullOrderRecord, merchantFields });
       return {
         order_id: orderId,
         shopify_order_number: asText(orderFields["Shopify Order Number"]),
