@@ -6104,6 +6104,56 @@ app.get("/api/sendcloud/parcel", async (req, res) => {
  * and the rule for what belongs in one box lives here rather than in two
  * places that can drift apart.
  */
+/*
+ * The label for a Labels On Contract store's order whose pair is already
+ * on our shelf, asked for by the portal.
+ *
+ * The portal's label request posted a Discord request in the store's label
+ * channel for every store, so an own pair linked to a UNION order sat on
+ * Requested Label waiting for a label UNION does not make (ORD-036161).
+ * For a contract store it now asks here instead, and the label is made the
+ * way the parcel scan makes it.
+ */
+app.post("/api/contract-store-label", async (req, res) => {
+  if (!serviceCallAllowed(req)) {
+    return res.status(401).json({ error: "Not allowed" });
+  }
+
+  const recordId = asText(req.body?.record_id);
+
+  if (!/^rec[A-Za-z0-9]{14}$/.test(recordId)) {
+    return res.status(400).json({ error: "Missing or invalid record_id" });
+  }
+
+  try {
+    const orderRecord = await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).find(recordId);
+    const orderFields = orderRecord.fields || {};
+    const orderId = asText(orderFields["Order ID"]) || recordId;
+
+    if (asText(orderFields["Tracking Number"])) {
+      return res.status(200).json({ ok: true, already: true, order_id: orderId });
+    }
+
+    const clientId = first(orderFields["Client"]);
+    if (!clientId) throw new Error(`The Order ${orderId} has no linked Client`);
+
+    const merchantRecord = await airtable(AIRTABLE_MERCHANTS_TABLE).find(clientId);
+    const merchantFields = merchantRecord.fields || {};
+
+    if (!merchantFields["Labels On Contract?"]) {
+      return res.status(400).json({ error: `${orderId}: store is not on Labels On Contract` });
+    }
+
+    const { carrier, shopifyFulfillment } = await createContractStoreLabel({ orderRecord, merchantFields });
+
+    return res.status(200).json({ ok: true, order_id: orderId, carrier, shopify: shopifyFulfillment });
+  } catch (error) {
+    console.error(`contract-store-label ${recordId} failed:`, error.message);
+    await markUnfulfilledOrderLabelError(recordId, error.message).catch(() => {});
+    return res.status(500).json({ error: error.message });
+  }
+});
+
 app.get("/api/parcel-siblings", async (req, res) => {
   try {
     const recordId = asText(req.query.record_id);
