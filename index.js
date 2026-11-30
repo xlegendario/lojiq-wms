@@ -2153,6 +2153,69 @@ async function findManualStockOrderMatch({ sellerId, sellerRecordId, sku, size }
 }
 
 /*
+ * The Sendcloud sender address a Labels On Contract store's labels go out
+ * with, so the shopper sees the store's name on the parcel and not ours.
+ *
+ * Sendcloud's API can only list sender addresses, not create them: each
+ * store's address is made once in the Sendcloud panel (Settings > Addresses
+ * > Sender, under the brand our carrier contracts hang off), with the
+ * store's name as company name. The first label after that finds it here by
+ * name and writes its id onto the Merchant, so later labels skip the lookup.
+ *
+ * No address with that name yet: the account default, which is what every
+ * contract label used before this existed. A label is never held up for it.
+ */
+async function contractStoreSenderAddressId({ merchantRecordId, merchantFields }) {
+  const saved = asText(merchantFields["Sendcloud Sender Address ID"]);
+  if (/^\d+$/.test(saved)) return saved;
+
+  const storeName = asText(merchantFields["Store Name"]);
+  if (!storeName) return "";
+
+  const addresses = await listSendcloudSenderAddresses().catch((error) => {
+    console.warn(`Sendcloud sender addresses unreadable for ${storeName}:`, error.message);
+    return [];
+  });
+
+  if (!Array.isArray(addresses)) return "";
+
+  const norm = (value) => asText(value).toLowerCase().replace(/\s+/g, " ").trim();
+  const match = addresses.find((address) => norm(address.company) === norm(storeName));
+
+  if (!match) {
+    console.warn(`No Sendcloud sender address named "${storeName}" - label uses the account default`);
+    return "";
+  }
+
+  if (merchantRecordId) {
+    await airtable(AIRTABLE_MERCHANTS_TABLE)
+      .update(merchantRecordId, { "Sendcloud Sender Address ID": String(match.id) })
+      .catch((error) => console.warn(`Could not save sender address on ${storeName}:`, error.message));
+  }
+
+  return String(match.id);
+}
+
+/*
+ * A store sender address under a brand without our carrier contracts makes
+ * Sendcloud refuse the label ("No subbroker contract found"). Then the label
+ * is made again with the account default, so the parcel still leaves today.
+ */
+async function createSendcloudLabelAsStore(args, { merchantRecordId, merchantFields }) {
+  const senderAddressId = await contractStoreSenderAddressId({ merchantRecordId, merchantFields });
+
+  if (!senderAddressId) return createSendcloudLabel(args);
+
+  try {
+    return await createSendcloudLabel({ ...args, senderAddressId });
+  } catch (error) {
+    if (!/subbroker|contract/i.test(error.message)) throw error;
+    console.warn(`${args.orderId}: store sender address ${senderAddressId} refused (${error.message}) - retrying with the account default`);
+    return createSendcloudLabel(args);
+  }
+}
+
+/*
  * Makes the label for a store whose shipping we pay for (Labels On Contract)
  * and attaches it to the order.
  *
@@ -2215,7 +2278,7 @@ async function createContractStoreLabel({ orderRecord, merchantFields }) {
     shopifyOrder
   });
 
-  const sendcloud = await createSendcloudLabel({
+  const sendcloud = await createSendcloudLabelAsStore({
     customerAddress,
     shippingOptionCode: method.id,
     orderId,
@@ -2223,7 +2286,7 @@ async function createContractStoreLabel({ orderRecord, merchantFields }) {
     shopifyOrderNumber,
     weightKg: SENDCLOUD_MARKETPLACE_WEIGHT_KG,
     servicePointId: servicePoint?.point?.id || null
-  });
+  }, { merchantRecordId: first(orderFields["Client"]), merchantFields });
 
   const labelPdfBuffer = await fetchBuffer(sendcloud.labelUrl, {
     Authorization: buildBasicAuthHeader(SENDCLOUD_PUBLIC_KEY, SENDCLOUD_SECRET_KEY)
@@ -4178,8 +4241,6 @@ app.post("/api/receive-parcel", async (req, res) => {
       
       const labelsOnContract = !!merchantFields["Labels On Contract?"];
       const labelRequestChannelId = asText(merchantFields["Label Request Channel ID"]);
-      const sendcloudSenderAddressId = asText(merchantFields["Sendcloud Sender Address ID"]);
-      const senderDisplayName = asText(merchantFields["Sender Display Name"]);
 
       if (!labelsOnContract) {
         if (!labelRequestChannelId) {
@@ -6543,7 +6604,7 @@ app.post("/api/request-label", async (req, res) => {
       });
     }
 
-    const sendcloud = await createSendcloudLabel({
+    const sendcloud = await createSendcloudLabelAsStore({
       customerAddress,
       shippingOptionCode: method.id,
       orderId,
@@ -6552,7 +6613,7 @@ app.post("/api/request-label", async (req, res) => {
       weightKg: storeParcelWeightKg,
       contractId: /^\d+$/.test(asText(req.body?.contract_id)) ? asText(req.body.contract_id) : null,
       servicePointId: servicePoint?.point?.id || null
-    });
+    }, { merchantRecordId: clientId, merchantFields });
 
     const labelPdfBuffer = await fetchBuffer(sendcloud.labelUrl, {
       Authorization: buildBasicAuthHeader(SENDCLOUD_PUBLIC_KEY, SENDCLOUD_SECRET_KEY)
