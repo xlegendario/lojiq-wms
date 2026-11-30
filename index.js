@@ -2152,6 +2152,124 @@ async function findManualStockOrderMatch({ sellerId, sellerRecordId, sku, size }
   ) || null;
 }
 
+/*
+ * Makes the label for a store whose shipping we pay for (Labels On Contract)
+ * and attaches it to the order.
+ *
+ * Shared by the parcel scan and Manual Stock Input. Manual receiving used to
+ * post a Discord label request for every store, contract or not, so a GOAT
+ * pair for UNION sat on Requested Label waiting for a label nobody would
+ * send: UNION does not make labels, we do (ORD-034334).
+ */
+async function createContractStoreLabel({ orderRecord, merchantFields }) {
+  const orderFields = orderRecord.fields || {};
+  const orderId = asText(orderFields["Order ID"]) || orderRecord.id;
+
+  const shopDomain = asText(merchantFields["Shopify Store URL"])
+    .replace(/^https?:\/\//, "")
+    .replace(/\/$/, "");
+
+  const accessToken = asText(merchantFields["Shopify Token"]);
+  const shopifyOrderId = asText(orderFields["Shopify Order ID"]);
+  const storeName = asText(orderFields["Store Name"]) || asText(merchantFields["Store Name"]);
+  const shopifyOrderNumber = asText(orderFields["Shopify Order Number"]);
+
+  if (!shopDomain) {
+    throw new Error(`Missing Shopify Store URL for merchant linked to order ${orderId}`);
+  }
+
+  if (!accessToken) {
+    throw new Error(`Missing Shopify Token for merchant linked to order ${orderId}`);
+  }
+
+  if (!shopifyOrderId) {
+    throw new Error(`Missing Shopify Order ID on order ${orderId}`);
+  }
+
+  const shopifyOrder = await getShopifyOrder({
+    shopDomain,
+    accessToken,
+    orderId: shopifyOrderId
+  });
+
+  const customerAddress = extractCustomerAddress(shopifyOrder);
+
+  if (!customerAddress.houseNumber) {
+    throw new Error(`Customer address is missing a detectable house number for order ${orderId}`);
+  }
+
+  /*
+    The pair is on our table, so it leaves from here. Same choice as a
+    Request Label, with the warehouse as the consignor.
+
+    FIXED - this read Outbound Shipping Codes, which only has NL, BE and
+    DE: a shopper anywhere else got no label.
+  */
+  const { carrier, method, servicePoint } = await pickStoreShipping({
+    orderId,
+    fromCountry: "NL",
+    customerAddress,
+    weightKg: Number(SENDCLOUD_MARKETPLACE_WEIGHT_KG),
+    shopDomain,
+    accessToken,
+    shopifyOrder
+  });
+
+  const sendcloud = await createSendcloudLabel({
+    customerAddress,
+    shippingOptionCode: method.id,
+    orderId,
+    storeName,
+    shopifyOrderNumber,
+    weightKg: SENDCLOUD_MARKETPLACE_WEIGHT_KG,
+    servicePointId: servicePoint?.point?.id || null
+  });
+
+  const labelPdfBuffer = await fetchBuffer(sendcloud.labelUrl, {
+    Authorization: buildBasicAuthHeader(SENDCLOUD_PUBLIC_KEY, SENDCLOUD_SECRET_KEY)
+  });
+
+  const r2Key = `shipping-labels/${sanitizeFileName(orderId)}.pdf`;
+  const uploadedPdfUrl = await uploadPdfToR2({
+    key: r2Key,
+    pdfBuffer: labelPdfBuffer
+  });
+
+  await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(orderRecord.id, {
+    "Fulfillment Status": "Requested Label",
+    "Tracking Number": sendcloud.trackingNumber,
+    "Shipping Carrier": carrier,
+    "Shipping Label": [
+      {
+        url: uploadedPdfUrl,
+        filename: `${sanitizeFileName(orderId)}.pdf`
+      }
+    ],
+    "Shipping Label URL (Permanent)": uploadedPdfUrl,
+    "Label Error Message": null
+  });
+
+  // Told after the record says Requested Label - see /api/request-label.
+  let shopifyFulfillment = null;
+
+  if ((asText(merchantFields["Shopify Fulfillment Mode"]) || "None") !== "None") {
+    shopifyFulfillment = await fulfillShopifyOrderWithTracking({
+      shopDomain,
+      accessToken,
+      shopifyOrderId,
+      variantIds: [orderFields["Shopify Variant ID"]],
+      trackingNumber: sendcloud.trackingNumber,
+      trackingUrl: sendcloud.trackingUrl,
+      carrier
+    }).catch((error) => {
+      console.error(`${orderId}: label made, Shopify not told:`, error.message);
+      return { error: error.message };
+    });
+  }
+
+  return { carrier, shopifyFulfillment };
+}
+
 async function sendLabelRequestForUnfulfilledOrder(orderRecord) {
   const orderFields = orderRecord.fields || {};
   const orderId = asText(orderFields["Order ID"]) || orderRecord.id;
@@ -2201,6 +2319,24 @@ async function sendLabelRequestForUnfulfilledOrder(orderRecord) {
 
   const merchantRecord = await airtable(AIRTABLE_MERCHANTS_TABLE).find(clientId);
   const merchantFields = merchantRecord.fields || {};
+
+  // The pair is on our table and the store's labels are ours to make: make
+  // it now, the same as the parcel scan does.
+  if (merchantFields["Labels On Contract?"]) {
+    try {
+      const { carrier } = await createContractStoreLabel({ orderRecord, merchantFields });
+      return {
+        order_id: orderId,
+        shopify_order_number: asText(orderFields["Shopify Order Number"]),
+        sku: asText(orderFields["SKU"]),
+        size: asText(orderFields["Size"]),
+        carrier
+      };
+    } catch (error) {
+      await markUnfulfilledOrderLabelError(orderRecord.id, error.message).catch(() => {});
+      throw new Error(`Label for ${orderId} could not be made: ${error.message}`);
+    }
+  }
 
   const labelRequestChannelId = asText(merchantFields["Label Request Channel ID"]);
   if (!labelRequestChannelId) {
@@ -4098,107 +4234,10 @@ app.post("/api/receive-parcel", async (req, res) => {
         });
       }
 
-      const shopDomain = asText(merchantFields["Shopify Store URL"])
-        .replace(/^https?:\/\//, "")
-        .replace(/\/$/, "");
-
-      const accessToken = asText(merchantFields["Shopify Token"]);
-      const shopifyOrderId = asText(orderFields["Shopify Order ID"]);
-      const storeName = asText(orderFields["Store Name"]) || asText(merchantFields["Store Name"]);
-      const shopifyOrderNumber = asText(orderFields["Shopify Order Number"]);
-
-      if (!shopDomain) {
-        throw new Error(`Missing Shopify Store URL for merchant linked to order ${orderId}`);
-      }
-
-      if (!accessToken) {
-        throw new Error(`Missing Shopify Token for merchant linked to order ${orderId}`);
-      }
-
-      if (!shopifyOrderId) {
-        throw new Error(`Missing Shopify Order ID on order ${orderId}`);
-      }
-
-      const shopifyOrder = await getShopifyOrder({
-        shopDomain,
-        accessToken,
-        orderId: shopifyOrderId
+      const { carrier, shopifyFulfillment } = await createContractStoreLabel({
+        orderRecord,
+        merchantFields
       });
-
-      const customerAddress = extractCustomerAddress(shopifyOrder);
-
-      if (!customerAddress.houseNumber) {
-        throw new Error(`Customer address is missing a detectable house number for order ${orderId}`);
-      }
-
-      /*
-        The pair is on our table, so it leaves from here. Same choice as a
-        Request Label, with the warehouse as the consignor.
-
-        FIXED - this read Outbound Shipping Codes, which only has NL, BE and
-        DE: a shopper anywhere else got no label.
-      */
-      const { carrier, method, servicePoint } = await pickStoreShipping({
-        orderId,
-        fromCountry: "NL",
-        customerAddress,
-        weightKg: Number(SENDCLOUD_MARKETPLACE_WEIGHT_KG),
-        shopDomain,
-        accessToken,
-        shopifyOrder
-      });
-
-      const sendcloud = await createSendcloudLabel({
-        customerAddress,
-        shippingOptionCode: method.id,
-        orderId,
-        storeName,
-        shopifyOrderNumber,
-        weightKg: SENDCLOUD_MARKETPLACE_WEIGHT_KG,
-        servicePointId: servicePoint?.point?.id || null
-      });
-
-      const labelPdfBuffer = await fetchBuffer(sendcloud.labelUrl, {
-        Authorization: buildBasicAuthHeader(SENDCLOUD_PUBLIC_KEY, SENDCLOUD_SECRET_KEY)
-      });
-
-      const r2Key = `shipping-labels/${sanitizeFileName(orderId)}.pdf`;
-      const uploadedPdfUrl = await uploadPdfToR2({
-        key: r2Key,
-        pdfBuffer: labelPdfBuffer
-      });
-
-      await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(orderRecord.id, {
-        "Fulfillment Status": "Requested Label",
-        "Tracking Number": sendcloud.trackingNumber,
-        "Shipping Carrier": carrier,
-        "Shipping Label": [
-          {
-            url: uploadedPdfUrl,
-            filename: `${sanitizeFileName(orderId)}.pdf`
-          }
-        ],
-        "Shipping Label URL (Permanent)": uploadedPdfUrl,
-        "Label Error Message": null
-      });
-
-      // Told after the record says Requested Label - see /api/request-label.
-      let shopifyFulfillment = null;
-
-      if ((asText(merchantFields["Shopify Fulfillment Mode"]) || "None") !== "None") {
-        shopifyFulfillment = await fulfillShopifyOrderWithTracking({
-          shopDomain,
-          accessToken,
-          shopifyOrderId,
-          variantIds: [orderFields["Shopify Variant ID"]],
-          trackingNumber: sendcloud.trackingNumber,
-          trackingUrl: sendcloud.trackingUrl,
-          carrier
-        }).catch((error) => {
-          console.error(`${orderId}: label made, Shopify not told:`, error.message);
-          return { error: error.message };
-        });
-      }
 
       return res.status(200).json({
         message: `Label is requested for ${orderId} successfully`,
