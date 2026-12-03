@@ -6119,6 +6119,12 @@ app.post("/api/contract-store-label", async (req, res) => {
     return res.status(401).json({ error: "Not allowed" });
   }
 
+  // Lets the portal see this build understands only_if_here before it
+  // relies on it: an older one would make a label for any pair.
+  if (req.body?.probe === true) {
+    return res.status(200).json({ ok: true, supports: ["only_if_here"] });
+  }
+
   const recordId = asText(req.body?.record_id);
 
   if (!/^rec[A-Za-z0-9]{14}$/.test(recordId)) {
@@ -6142,6 +6148,30 @@ app.post("/api/contract-store-label", async (req, res) => {
 
     if (!merchantFields["Labels On Contract?"]) {
       return res.status(400).json({ error: `${orderId}: store is not on Labels On Contract` });
+    }
+
+    /*
+     * Only when the pair is really here.
+     *
+     * The portal's Request Label button asks this for every contract-store
+     * order, and this side knows who keeps stock here - the same rule
+     * Receive Pairs and the parcel scan go by. A Vinted pair (SE-00467)
+     * was on the shelf, but the portal only knew "Own Stock?", so ORD-034022
+     * got a Discord request UNION never answers (03-12-2026). A consignor's
+     * pair still leaving from his own address is answered "not here", and
+     * the portal asks for his label the usual way.
+     */
+    if (req.body?.only_if_here === true) {
+      const unitId = first(orderFields["Linked Inventory Unit"]);
+      const unit = unitId
+        ? await airtable(AIRTABLE_INVENTORY_UNITS_TABLE).find(unitId).catch(() => null)
+        : null;
+
+      const here = arrivedAtWarehouse(orderRecord) || (unit ? await isWarehouseItem(unit) : false);
+
+      if (!here) {
+        return res.status(200).json({ ok: false, not_here: true, order_id: orderId });
+      }
     }
 
     const { carrier, shopifyFulfillment } = await createContractStoreLabel({ orderRecord, merchantFields });
