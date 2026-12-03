@@ -484,7 +484,14 @@ function extractCustomerAddress(shopifyOrder) {
     postalCode: addr.zip || "",
     country: addr.country_code || "",
     email: shopifyOrder?.email || "",
-    phone: addr.phone || ""
+    // The shipping address is often without one while the checkout still
+    // has it elsewhere; the carrier would rather reach the shopper than us.
+    phone:
+      addr.phone ||
+      shopifyOrder?.phone ||
+      shopifyOrder?.billing_address?.phone ||
+      shopifyOrder?.customer?.phone ||
+      ""
   };
 }
 
@@ -2285,6 +2292,11 @@ async function createContractStoreLabel({ orderRecord, merchantFields }) {
     storeName,
     shopifyOrderNumber,
     weightKg: SENDCLOUD_MARKETPLACE_WEIGHT_KG,
+    // Sendcloud refuses a service-point parcel without a telephone, and a
+    // shopper who leaves none on the order is not rare: ORD-033976 for
+    // UNION came back "Telephone is required for servicepoint shipment".
+    // The marketplace labels fall back to our own number the same way.
+    fallbackPhone: SENDCLOUD_MARKETPLACE_FALLBACK_PHONE,
     servicePointId: servicePoint?.point?.id || null
   }, { merchantRecordId: first(orderFields["Client"]), merchantFields });
 
