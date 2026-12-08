@@ -1557,12 +1557,30 @@ function parseTrackingNumbers(value) {
  * It is checked before the lists, and the lists stay as the fallback for
  * units made before the field existed.
  */
+/*
+ * Sellers whose every pair is on our shelf, whatever its Item ID.
+ *
+ * The OUT- rule below covers sellers we buy for; SE-00281 also consigns
+ * through his own shelf, and those units are CS-. Dario (08-12-2026):
+ * "SE-00281 gaat altijd via mij". ORD-037389 (CS-009626) was Ready to Ship
+ * with its Woovin label and never showed in Pack & Ship.
+ */
+const ALWAYS_WAREHOUSE_SELLER_CODES = ["SE-00281"];
+
 function isOwnStockUnit(inventoryRecord) {
   return inventoryRecord?.fields?.["Own Stock?"] === true;
 }
 
 function isWarehouseItemFast(inventoryRecord, sellerCodeById) {
   if (isOwnStockUnit(inventoryRecord)) {
+    return true;
+  }
+
+  const unitSellerIds = Array.isArray(inventoryRecord.fields["Seller ID"])
+    ? inventoryRecord.fields["Seller ID"]
+    : [];
+
+  if (unitSellerIds.some((id) => ALWAYS_WAREHOUSE_SELLER_CODES.includes(sellerCodeById?.get(id)))) {
     return true;
   }
 
@@ -1620,6 +1638,12 @@ async function isWarehouseItem(inventoryRecord) {
   const sellerRecordIds = Array.isArray(inventoryRecord?.fields["Seller ID"])
     ? inventoryRecord.fields["Seller ID"]
     : [];
+
+  for (const sellerRecordId of sellerRecordIds) {
+    if (ALWAYS_WAREHOUSE_SELLER_CODES.includes(await getSellerCodeFromRecordId(sellerRecordId))) {
+      return true;
+    }
+  }
 
   // Always allowed
   if (
