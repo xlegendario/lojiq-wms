@@ -543,7 +543,8 @@ function customerAddressFromOrderFields(orderFields) {
     postalCode: asText(orderFields["Customer Zipcode"]),
     country: asText(orderFields["Customer Country"]).toUpperCase(),
     email: asText(orderFields["Customer Email"]),
-    phone: ""
+    // Only a store warehouse has one (APLUG); otherwise our own number.
+    phone: asText(orderFields["Customer Phone"])
   };
 }
 
