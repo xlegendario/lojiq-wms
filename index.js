@@ -6394,8 +6394,8 @@ app.post("/api/inbound-batch/label", async (req, res) => {
  *
  * items: [{ order_record_id, result, note }], result one of
  *   "ok"       - in the box: Received, and the buyer's label is fetched
- *   "missing"  - not in the box: stays on its way, flagged on the order and
- *                the pair (Issue Status Troubled) so we know whom to ask
+ *   "missing"  - not in the box: back in the seller's open batch for his
+ *                next box, with a note on the order; not Lost, no label
  *   a problem  - in the box but not sellable as sold: Damaged, Flawed, Worn,
  *                Wrong SKU, Wrong Size, Incomplete, Fake. Received, NO label;
  *                the pair goes Troubled (Fake: Void) with the problem written
@@ -6446,19 +6446,19 @@ app.post("/api/inbound-batch/check", async (req, res) => {
         `${today} ${batch}: ${what}${note ? ` - ${note}` : ""}${boxNote ? ` [box: ${boxNote}]` : ""}`;
 
       if (result === "missing") {
-        await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(record.id, { "Inbound Check": line("MISSING from the box") });
+        // Not in the box, but not lost either: it may come in the seller's
+        // next box. The order goes back to his open batch on the dashboard
+        // (off this box's tracking, so a later box can carry it), and no
+        // label is asked for. The note stays on the order.
+        await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(record.id, {
+          "Inbound Status": "In Batch",
+          "Inbound Tracking Number": "",
+          "Inbound Batch": "",
+          "Inbound Label URL": null,
+          "Inbound Check": line("MISSING from the box, back in the seller's batch")
+        }, { typecast: true });
 
-        if (unitId) {
-          const unit = await airtable("Inventory Units").find(unitId).catch(() => null);
-          await airtable("Inventory Units")
-            .update(unitId, {
-              "Issue Status": "Troubled",
-              "Item Condition": inboundConditionWith(`Missing from inbound box ${batch} (${today})`, unit?.fields?.["Item Condition"])
-            }, { typecast: true })
-            .catch((e) => console.error(`unit ${unitId}:`, e.message));
-        }
-
-        results.push({ order_id: orderId, ok: true, note: "marked missing" });
+        results.push({ order_id: orderId, ok: true, note: "missing: back in the seller's batch for his next box" });
         continue;
       }
 
