@@ -6,6 +6,7 @@ import Airtable from "airtable";
 import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
 import { PDFDocument } from "pdf-lib";
 import returnsRouter from "./src/routes/returns.js";
+import { createInboundBatchLabels, sellerReturnAddress, warehouseReturnAddress } from "./src/inboundBatch.js";
 
 dotenv.config();
 
@@ -4204,6 +4205,7 @@ app.post("/api/receive-parcel", async (req, res) => {
           "Claimed Seller ID",
           "Inbound Tracking Number",
           "Inbound Status",
+          "Inbound Batch",
           "Marketplace"
         ],
         filterByFormula: `OR(
@@ -4225,9 +4227,60 @@ app.post("/api/receive-parcel", async (req, res) => {
      * Before the label request below, because that one asks a store for a
      * label - and here the label is already waiting at the marketplace.
      */
-    const arrivedForOrder = unfulfilledRecords.find(
+    const arrivedForOrders = unfulfilledRecords.filter(
       (record) => asText(record.fields["Inbound Tracking Number"]) === trackingNumber
     );
+
+    /*
+     * NEW - an inbound batch box holds several orders on one tracking.
+     *
+     * Each is received and sent on exactly as a single one is below; the
+     * answer lists them all, so whoever scanned sees what should be in the
+     * box and what could not get its label.
+     */
+    if (arrivedForOrders.length > 1) {
+      const results = [];
+
+      for (const record of arrivedForOrders) {
+        const orderId = asText(record.fields["Order ID"]) || record.id;
+        const deadStatus = asText(record.fields["Fulfillment Status"]);
+
+        await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(record.id, {
+          "Inbound Status": "Received"
+        });
+
+        if (["Cancelled", "Returned"].includes(deadStatus)) {
+          results.push({ order_id: orderId, ok: false, note: `${deadStatus} - scan this pair under Returns` });
+          continue;
+        }
+
+        const fetched = await callPortal("/api/internal/marketplace/label-after-arrival", {
+          order_record_id: record.id
+        }).catch((error) => ({ ok: false, error: error.message }));
+
+        results.push({
+          order_id: orderId,
+          ok: fetched?.ok !== false,
+          note: fetched?.ok === false ? `label failed: ${fetched.error || "unknown"}` : "label ready"
+        });
+      }
+
+      const failed = results.filter((r) => !r.ok);
+
+      return res.status(200).json({
+        message:
+          `Box with ${results.length} pairs received (${asText(arrivedForOrders[0].fields["Inbound Batch"]) || trackingNumber}): ` +
+          results.map((r) => `${r.order_id} ${r.note}`).join("; "),
+        exists: true,
+        flow_type: "inbound_batch",
+        matched_unfulfilled_order: true,
+        order_ids: results.map((r) => r.order_id),
+        results,
+        label_ready: failed.length === 0
+      });
+    }
+
+    const arrivedForOrder = arrivedForOrders[0];
 
     if (arrivedForOrder) {
       const orderId = asText(arrivedForOrder.fields["Order ID"]) || arrivedForOrder.id;
@@ -6207,6 +6260,100 @@ app.get("/api/sendcloud/parcel", async (req, res) => {
  * For a contract store it now asks here instead, and the label is made the
  * way the parcel scan makes it.
  */
+/*
+ * NEW - the label for one inbound batch box.
+ *
+ * Called by the KC portal when a consignor ships his inbound batch (see
+ * routeOrderToInboundBatch there). One Sendcloud return from his own address
+ * to our warehouse, so the label's sender is where the parcel really starts
+ * - which is what UPS in Vecses wants to see. Every order in the box gets
+ * the same tracking, label and batch name; the scan in Receive Parcels then
+ * brings them all in at once.
+ */
+app.post("/api/inbound-batch/label", async (req, res) => {
+  if (!serviceCallAllowed(req)) return res.status(401).json({ error: "Unauthorized" });
+
+  try {
+    const sellerRecordId = asText(req.body?.seller_record_id);
+    const orderRecordIds = [...new Set((req.body?.order_record_ids || []).map(asText).filter(Boolean))];
+    const batchCode = asText(req.body?.batch_code);
+    const weightKg = Number(req.body?.weight_kg);
+
+    if (!sellerRecordId || !orderRecordIds.length || !batchCode || !(weightKg > 0)) {
+      return res.status(400).json({ error: "seller_record_id, order_record_ids, batch_code and weight_kg are required" });
+    }
+
+    const seller = await airtable(AIRTABLE_SELLERS_TABLE).find(sellerRecordId);
+
+    const orders = await Promise.all(
+      orderRecordIds.map((id) => airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).find(id))
+    );
+
+    // Never a second label for a pair that already travels in a box.
+    const taken = orders.filter(
+      (o) => asText(o.fields["Inbound Batch"]) || asText(o.fields["Inbound Tracking Number"])
+    );
+
+    if (taken.length) {
+      return res.status(409).json({
+        error: `Already in a box: ${taken.map((o) => asText(o.fields["Order ID"]) || o.id).join(", ")}`
+      });
+    }
+
+    const labels = createInboundBatchLabels({
+      authHeader: buildBasicAuthHeader(SENDCLOUD_PUBLIC_KEY, SENDCLOUD_SECRET_KEY),
+      optionCode: process.env.INBOUND_RETURN_SHIPPING_OPTION_CODE || ""
+    });
+
+    const made = await labels.createReturnLabel({
+      from: sellerReturnAddress(seller.fields),
+      to: warehouseReturnAddress(warehouseAddress()),
+      weightKg,
+      orderNumber: batchCode,
+      reference: `${batchCode}-${Date.now()}`,
+      items: orders.map((o) => ({
+        description: asText(o.fields["Product Name"]) || "Sneakers",
+        sku: asText(o.fields["SKU"]) || undefined
+      }))
+    });
+
+    const labelUrl = await uploadPdfToR2({
+      key: `shipping-labels/${sanitizeFileName(batchCode)}-inbound.pdf`,
+      pdfBuffer: made.pdf
+    });
+
+    for (const order of orders) {
+      await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(
+        order.id,
+        {
+          "Inbound Status": "Awaiting Shipment",
+          "Inbound Tracking Number": made.trackingNumber,
+          "Inbound Label URL": labelUrl,
+          "Inbound Batch": batchCode
+        },
+        { typecast: true }
+      );
+    }
+
+    console.log(
+      `📦 inbound batch ${batchCode}: ${orders.length} pair(s), ${made.option}, ` +
+        `tracking ${made.trackingNumber} (return ${made.returnId}).`
+    );
+
+    return res.json({
+      ok: true,
+      batch: batchCode,
+      tracking_number: made.trackingNumber,
+      label_url: labelUrl,
+      return_id: made.returnId,
+      parcel_id: made.parcelId
+    });
+  } catch (err) {
+    console.error("inbound-batch label failed:", err);
+    return res.status(err.statusCode || 500).json({ error: err.message });
+  }
+});
+
 app.post("/api/contract-store-label", async (req, res) => {
   if (!serviceCallAllowed(req)) {
     return res.status(401).json({ error: "Not allowed" });
