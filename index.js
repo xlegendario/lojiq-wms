@@ -1711,6 +1711,57 @@ async function isWarehouseItem(inventoryRecord) {
   return false;
 }
 
+const MEMBER_WTBS_TABLE = "Member WTBs";
+
+const MEMBER_WTB_READY_FILTER = `AND(
+  {Fulfillment Status} = 'Ready to Ship',
+  OR(
+    {Shipping Status} = BLANK(),
+    TRIM({Shipping Status} & '') = '',
+    {Shipping Status} = 'Pending'
+  )
+)`;
+
+// The pairs of one Member WTB that are on our shelf.
+async function memberWtbWarehouseUnits(record) {
+  const unitIds = Array.isArray(record.fields["Linked Inventory Unit"]) ? record.fields["Linked Inventory Unit"] : [];
+  const units = await Promise.all(unitIds.map((id) => airtable(AIRTABLE_INVENTORY_UNITS_TABLE).find(id)));
+  const here = [];
+
+  for (const unit of units) {
+    if (await isWarehouseItem(unit)) here.push(unit);
+  }
+
+  return here;
+}
+
+async function getMemberWtbPackShipOptions() {
+  const records = await airtable(MEMBER_WTBS_TABLE)
+    .select({
+      fields: ["Member WTB ID", "Buyer Name", "Linked Inventory Unit", "Tracking Number"],
+      filterByFormula: `AND(${MEMBER_WTB_READY_FILTER}, TRIM({Tracking Number} & '') != '')`
+    })
+    .all();
+
+  const options = [];
+
+  for (const record of records) {
+    if (!(await memberWtbWarehouseUnits(record)).length) continue;
+
+    const buyer = Array.isArray(record.fields["Buyer Name"]) ? record.fields["Buyer Name"][0] : record.fields["Buyer Name"];
+
+    options.push({
+      id: record.id,
+      source_table: "member_wtbs",
+      label: `${asText(record.fields["Member WTB ID"]) || record.id} - ${asText(buyer) || "Unknown Buyer"}`,
+      shipping_status: "Ready to Ship",
+      tracking_numbers_count: 1
+    });
+  }
+
+  return options;
+}
+
 async function getPackShipOutboundOptions() {
   const forwardingRecords = await airtable(AIRTABLE_FORWARDING_SERVICE_LOG_TABLE)
     .select({
@@ -1806,6 +1857,19 @@ async function getPackShipOutboundOptions() {
     }
   } catch (error) {
     console.error("pack-ship: external sales from Supabase not loaded:", error.message);
+  }
+
+  /*
+    Member WTBs sent from our own shelf. Pack & Ship only knew store orders,
+    forwards and external sales, so a want-to-buy filled from our stock had
+    a label and a tracking number and nowhere to be packed: MWTB-000601
+    (CS-008077, a Woovin return we kept) on 11-12-2026. A pair the seller
+    ships himself is not ours to pack, so the same warehouse check applies.
+  */
+  try {
+    salesOptions.push(...await getMemberWtbPackShipOptions());
+  } catch (error) {
+    console.error("pack-ship: member WTBs not loaded:", error.message);
   }
 
   const unfulfilledInventoryIds = [
@@ -3176,6 +3240,26 @@ async function getPackShipOutboundDetails(outboundId, sourceTable) {
         ? firstLabelRecord.fields["Shipping Label"]
         : [],
       items
+    };
+  }
+
+  if (sourceTable === "member_wtbs") {
+    const record = await airtable(MEMBER_WTBS_TABLE).find(outboundId);
+    const units = await memberWtbWarehouseUnits(record);
+
+    return {
+      id: record.id,
+      source_table: "member_wtbs",
+      shipping_status: asText(record.fields["Fulfillment Status"]),
+      tracking_numbers: [asText(record.fields["Tracking Number"])].filter(Boolean),
+      shipping_labels: Array.isArray(record.fields["Shipping Label"]) ? record.fields["Shipping Label"] : [],
+      items: units.map((unit) => ({
+        id: unit.id,
+        gtin: asText(unit.fields["Product GTIN"]),
+        product_name: asText(unit.fields["Product Name"]),
+        sku: asText(unit.fields["SKU"]),
+        size: asText(unit.fields["Size"])
+      }))
     };
   }
 
@@ -4816,6 +4900,21 @@ app.post("/api/submit-pack-ship", async (req, res) => {
       return res.status(200).json({
         ok: true
       });
+    }
+
+    if (sourceTable === "member_wtbs") {
+      const record = await airtable(MEMBER_WTBS_TABLE).find(outboundId);
+
+      if (asText(record.fields["Fulfillment Status"]) !== "Ready to Ship") {
+        return res.status(409).json({ error: `This Member WTB is ${asText(record.fields["Fulfillment Status"]) || "not Ready to Ship"}` });
+      }
+
+      // The same step a store order takes here: Fulfilled, and the pairs Sold.
+      // Shipping Status is left to the tracking, as it is for store orders.
+      await airtable(MEMBER_WTBS_TABLE).update(outboundId, { "Fulfillment Status": "Fulfilled" });
+      await updateInventoryUnitsToSold(packedInventoryUnitIds);
+
+      return res.status(200).json({ ok: true });
     }
 
     if (sourceTable === "external_sales") {
