@@ -987,6 +987,9 @@ async function createSendcloudLabel({
   weightKg = null,
   fallbackPhone = "",
   contractId = null,
+  // Only used to find the carrier's direct contract when Sendcloud says the
+  // method needs it - see directContractFor below.
+  carrier = "",
   // { length, width, height } in cm, all three or none: Sendcloud and the
   // carrier work out the volumetric weight from them.
   dimensionsCm = null,
@@ -1031,16 +1034,50 @@ async function createSendcloudLabel({
   // verbose-carrier: when the carrier refuses the announcement, Sendcloud
   // answers 400 with the carrier's own reason instead of a parcel that only
   // says "Announcement failed" (a partner label to Germany, 14-10-2026).
-  const res = await fetch(`${SENDCLOUD_PARCELS_URL}?errors=verbose-carrier`, {
-    method: "POST",
-    headers: {
-      Authorization: buildBasicAuthHeader(SENDCLOUD_PUBLIC_KEY, SENDCLOUD_SECRET_KEY),
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify(payload)
-  });
+  const postParcel = async () => {
+    const res = await fetch(`${SENDCLOUD_PARCELS_URL}?errors=verbose-carrier`, {
+      method: "POST",
+      headers: {
+        Authorization: buildBasicAuthHeader(SENDCLOUD_PUBLIC_KEY, SENDCLOUD_SECRET_KEY),
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify(payload)
+    });
 
-  const body = await res.json().catch(() => ({}));
+    return { res, body: await res.json().catch(() => ({})) };
+  };
+
+  let { res, body } = await postParcel();
+
+  /*
+    FIXED - every UPS label refused from 07-12-2026: "This method can only be
+    used when direct contract is selected."
+
+    Our own UPS contract (UPS x LOJIQ, direct) works again after its block in
+    September, and with it Sendcloud offers the plain "UPS Standard" again -
+    the name findSendcloudShippingMethod looks for first. The contract picked
+    for the parcel was still one of Sendcloud's own (subbroker) ones, and a
+    direct method cannot go on those. The method decides: when Sendcloud says
+    it needs the direct contract, the parcel goes on the carrier's active
+    direct contract instead. Asked once, so a refusal for any other reason is
+    still the one that is shown.
+  */
+  if (
+    !res.ok &&
+    payload.parcel.contract &&
+    /direct contract is selected/i.test(JSON.stringify(body))
+  ) {
+    const direct = await directContractFor(carrier);
+
+    if (direct && Number(direct) !== Number(payload.parcel.contract)) {
+      console.warn(
+        `${orderId}: method ${shippingOptionCode} needs a direct contract; ` +
+          `contract ${payload.parcel.contract} -> ${direct}.`
+      );
+      payload.parcel.contract = Number(direct);
+      ({ res, body } = await postParcel());
+    }
+  }
 
   if (!res.ok) {
     const said = JSON.stringify(body);
@@ -3863,6 +3900,7 @@ app.post("/api/partner-labels/create", async (req, res) => {
           weightKg: plan[i].weightKg,
           fallbackPhone: SENDCLOUD_MARKETPLACE_FALLBACK_PHONE,
           contractId,
+          carrier,
           dimensionsCm: plan[i].size
         });
 
@@ -5508,6 +5546,23 @@ async function sendcloudSenderCountry(senderAddressId) {
  * the parcel genuinely cannot go on our rates and the error from Sendcloud
  * is the right one to see.
  */
+/*
+ * The carrier's own (direct) contract, when exactly one is active.
+ *
+ * Without a carrier name it still answers if the account has a single
+ * active direct contract at all; with two or more it will not guess.
+ */
+async function directContractFor(carrier) {
+  const contracts = await listSendcloudContracts(asText(carrier).toLowerCase())
+    .catch(() => []);
+
+  if (!Array.isArray(contracts)) return null;
+
+  const direct = contracts.filter((c) => c.is_active && asText(c.type).toLowerCase() === "direct");
+
+  return direct.length === 1 ? direct[0].id : null;
+}
+
 async function pickSendcloudContract(carrier, fromCountry) {
   const country = asText(fromCountry).toUpperCase();
 
@@ -5942,7 +5997,8 @@ async function createMarketplaceLabel({
     senderAddressId: SENDCLOUD_MARKETPLACE_SENDER_ADDRESS_ID,
     weightKg: parcelWeightKg,
     fallbackPhone: SENDCLOUD_MARKETPLACE_FALLBACK_PHONE,
-    contractId: payingContract
+    contractId: payingContract,
+    carrier
   });
 
   const labelPdfBuffer = await fetchBuffer(sendcloud.labelUrl, {
