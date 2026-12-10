@@ -1999,6 +1999,43 @@ async function getSellerRecordFromLinkedSellerValue(value) {
   return await findSellerRecordBySellerId(sellerValue);
 }
 
+/*
+ * NEW - shipping rules, decided by the KC portal (/api/internal/shipping-route).
+ *
+ * UPS holds parcels from RO/HU/CZ whose label names another sender. Before
+ * a store is asked for a label: an order the consignor cannot ship from home
+ * goes to his inbound batch instead, and otherwise the store is told the
+ * only carriers he can post. If the portal cannot be reached the request
+ * goes out as before.
+ */
+async function shippingRouteForOrder(orderRecordId) {
+  try {
+    return await callPortal("/api/internal/shipping-route", { order_record_id: orderRecordId }, { timeoutMs: 15000 });
+  } catch (error) {
+    console.error(`shipping-route for ${orderRecordId} failed, old path:`, error.message);
+    return null;
+  }
+}
+
+function courierFromRoute(route, fallback) {
+  if (route?.route !== "direct" || !Array.isArray(route.carriers) || !route.carriers.length) return fallback;
+
+  return {
+    preferredCourier: route.carriers.join("/"),
+    instructionText:
+      `Please provide a ${route.carriers.join(" or ")} label only. ` +
+      `This consignor cannot ship other carriers' labels from his country.`
+  };
+}
+
+/*
+ * The carrier a tracking number belongs to: UPS numbers start with 1Z.
+ * Anything else is not guessed.
+ */
+function carrierFromTracking(trackingNumber) {
+  return /^1Z[0-9A-Z]{16}$/i.test(asText(trackingNumber).replace(/\s+/g, "")) ? "UPS" : "";
+}
+
 async function getSellerCountryCodeFromOrderFields(orderFields) {
   const warehouseSellerCodes = [
     "SE-00309",
@@ -2491,6 +2528,13 @@ async function sendLabelRequestForUnfulfilledOrder(orderRecord) {
   const labelRequestUrl =
     `${asText(APP_PUBLIC_BASE_URL).replace(/\/$/, "")}/label-request.html?record_id=${encodeURIComponent(orderRecord.id)}`;
 
+  const shippingRoute = await shippingRouteForOrder(orderRecord.id);
+
+  if (shippingRoute?.route === "via_warehouse") {
+    console.log(`📦 ${orderId}: no label request to the store, the pair goes to our warehouse first.`);
+    return { ok: true, batched: true };
+  }
+
   await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(orderRecord.id, {
     "Fulfillment Status": "Requested Label",
     "Label Error Message": null
@@ -2498,8 +2542,10 @@ async function sendLabelRequestForUnfulfilledOrder(orderRecord) {
 
   const sellerCountryCode = await getSellerCountryCodeFromOrderFields(orderFields);
 
-  const { preferredCourier, instructionText } =
-    await getPreferredCourierForCountryCode(sellerCountryCode);
+  const { preferredCourier, instructionText } = courierFromRoute(
+    shippingRoute,
+    await getPreferredCourierForCountryCode(sellerCountryCode)
+  );
 
   const courierInstruction =
     instructionText ||
@@ -6796,6 +6842,18 @@ app.post("/api/request-label", async (req, res) => {
       const labelRequestUrl =
         `${asText(APP_PUBLIC_BASE_URL).replace(/\/$/, "")}/label-request.html?record_id=${encodeURIComponent(orderRecord.id)}`;
 
+      const shippingRoute = await shippingRouteForOrder(orderRecord.id);
+
+      if (shippingRoute?.route === "via_warehouse") {
+        return res.status(200).json({
+          ok: true,
+          batched: true,
+          message:
+            `${orderId} goes to our warehouse first: it was added to your Inbound batch on the dashboard. ` +
+            `Ship it there together with your other pairs, in one box.`
+        });
+      }
+
       await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(orderRecord.id, {
         "Fulfillment Status": "Requested Label",
         "Label Error Message": null
@@ -6803,8 +6861,10 @@ app.post("/api/request-label", async (req, res) => {
 
       const sellerCountryCode = await getSellerCountryCodeFromOrderFields(orderFields);
 
-      const { preferredCourier, instructionText } =
-        await getPreferredCourierForCountryCode(sellerCountryCode);
+      const { preferredCourier, instructionText } = courierFromRoute(
+        shippingRoute,
+        await getPreferredCourierForCountryCode(sellerCountryCode)
+      );
       
       const courierInstruction =
         instructionText ||
@@ -7055,6 +7115,40 @@ async function labelDestination(record, { skipOrderChannel = false } = {}) {
    */
   if (arrivedAtWarehouse(record)) {
     return { skipped: "pair arrived at the warehouse" };
+  }
+
+  /*
+   * NEW - a label the consignor cannot post.
+   *
+   * Madonnina saw "UPS/DPD" for a Hungarian seller, could only make UPS,
+   * and the label went to the seller - a parcel for Vecses. Before posting,
+   * the portal is asked whether this consignor can post this carrier; if
+   * not, the label stays here for Huizen and the pair joins his inbound
+   * batch (the portal marks it).
+   */
+  const labelCarrier = carrierFromTracking(fields["Tracking Number"]);
+
+  if (labelCarrier && !arrivedAtWarehouse(record)) {
+    const check = await callPortal(
+      "/api/internal/shipping-route",
+      { order_record_id: record.id, label_carrier: labelCarrier },
+      { timeoutMs: 15000 }
+    ).catch((error) => {
+      console.error(`label carrier check for ${record.id} failed, label goes out:`, error.message);
+      return null;
+    });
+
+    if (check?.hold) {
+      await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE)
+        .update(record.id, {
+          "Label Error Message":
+            `${labelCarrier} label held: ${check.seller_id || "this consignor"} cannot post it from his country. ` +
+            `The pair comes to Huizen in his inbound batch; ship it from here on this label.`
+        })
+        .catch(() => {});
+
+      return { skipped: `${labelCarrier} label held for the warehouse (consignor cannot post it)` };
+    }
   }
 
   const claimedChannelId = asText(fields["Claimed Channel ID"]);
