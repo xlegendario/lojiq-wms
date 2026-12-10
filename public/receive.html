@@ -125,6 +125,26 @@
       font-family: Arial, Helvetica, sans-serif;
     }
     
+    .box-check { max-width: 760px; margin: 24px auto 0; padding: 18px; border-radius: 16px;
+      border: 2px solid #F2C94C; background: rgba(242,201,76,0.06); text-align: left; }
+    .box-check h2 { margin: 0 0 4px; font-size: 20px; }
+    .box-check .sub { color: var(--muted); font-size: 13px; margin-bottom: 12px; }
+    .bc-row { display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: center;
+      padding: 10px; border-radius: 10px; border: 1px solid var(--border); margin-bottom: 8px; background: var(--panel); }
+    .bc-row.ok { border-color: #27AE60; } .bc-row.missing { border-color: #EB5757; } .bc-row.problem { border-color: #F2994A; }
+    .bc-name { font-weight: 700; } .bc-meta { color: var(--muted); font-size: 12px; }
+    .bc-cancel { color: #EB5757; font-weight: 800; font-size: 12px; }
+    .bc-btns { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+    .bc-btns button, .bc-btns select, .bc-note, .bc-actions button, .bc-boxnote { font: inherit; border-radius: 8px; border: 1px solid var(--border);
+      background: #0B1A2C; color: var(--text); padding: 6px 10px; cursor: pointer; }
+    .bc-btns button.on-ok { background: #27AE60; color: #fff; } .bc-btns button.on-missing { background: #EB5757; color: #fff; }
+    .bc-btns select.on-problem { background: #F2994A; color: #111; }
+    .bc-note { grid-column: 1 / -1; width: 100%; box-sizing: border-box; cursor: text; }
+    .bc-actions { display: flex; gap: 10px; align-items: center; margin-top: 12px; flex-wrap: wrap; }
+    .bc-actions button.primary { background: var(--primary); color: #fff; font-weight: 800; padding: 10px 16px; }
+    .bc-boxnote { width: 100%; box-sizing: border-box; margin-top: 8px; cursor: text; }
+    .bc-result { margin-top: 10px; font-size: 13px; white-space: pre-line; }
+
     .manual-card {
       max-width: 640px;
       margin: 28px auto 0;
@@ -414,6 +434,8 @@
       Scan a parcel label. If no order is found, use Manual Stock Input below.
     </div>
     
+    <div class="box-check" id="boxCheck" style="display:none"></div>
+
     <div class="manual-card" id="manualStockCard">
       <div class="manual-title">Manual Stock Input</div>
     
@@ -653,6 +675,104 @@
       }
     }
 
+
+    /*
+     * Inbound box checklist: every pair that should be in the box, ticked off
+     * as in the box, missing, or in the box with a problem. Nothing is
+     * received until "Check in box" is pressed.
+     */
+    const PROBLEMS = ["Damaged", "Flawed", "Worn", "Wrong SKU", "Wrong Size", "Incomplete", "Fake"];
+    const boxCheck = document.getElementById("boxCheck");
+    let boxState = null;
+
+    function escHtml(v) {
+      return String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+    }
+
+    function showBoxChecklist(data) {
+      boxState = { tracking: data.tracking_number, batch: data.batch, items: data.items.filter((i) => !i.received).map((i) => ({ ...i, result: "", note: "" })) };
+      renderBox();
+      boxCheck.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+
+    function renderBox() {
+      if (!boxState) { boxCheck.style.display = "none"; boxCheck.innerHTML = ""; return; }
+      const done = boxState.items.filter((i) => i.result).length;
+      boxCheck.style.display = "block";
+      boxCheck.innerHTML = `
+        <h2>📦 ${escHtml(boxState.batch || "Inbound box")} - ${boxState.items.length} pair(s) expected</h2>
+        <div class="sub">Tracking ${escHtml(boxState.tracking)}. Open the box and tick off every pair. ${done}/${boxState.items.length} done.</div>
+        ${boxState.items.map((it, idx) => {
+          const cls = it.result === "ok" ? "ok" : it.result === "missing" ? "missing" : it.result ? "problem" : "";
+          const isProblem = PROBLEMS.includes(it.result);
+          return `<div class="bc-row ${cls}">
+            <div>
+              <div class="bc-name">${escHtml(it.product_name)} - ${escHtml(it.size)}</div>
+              <div class="bc-meta">${escHtml(it.order_id)} · ${escHtml(it.sku)} · ${escHtml(it.channel)}</div>
+              ${it.cancelled ? `<div class="bc-cancel">ORDER CANCELLED - pair stays here as consignor stock, no label</div>` : ""}
+            </div>
+            <div class="bc-btns">
+              <button type="button" data-i="${idx}" data-r="ok" class="${it.result === "ok" ? "on-ok" : ""}">✅ In box</button>
+              <button type="button" data-i="${idx}" data-r="missing" class="${it.result === "missing" ? "on-missing" : ""}">❌ Missing</button>
+              <select data-i="${idx}" class="${isProblem ? "on-problem" : ""}">
+                <option value="">⚠️ Problem…</option>
+                ${PROBLEMS.map((p) => `<option ${it.result === p ? "selected" : ""}>${p}</option>`).join("")}
+              </select>
+            </div>
+            ${it.result && it.result !== "ok" ? `<input class="bc-note" data-n="${idx}" placeholder="What is wrong? (note for the order and the pair)" value="${escHtml(it.note)}">` : ""}
+          </div>`;
+        }).join("")}
+        <input class="bc-boxnote" id="bcBoxNote" placeholder="Anything else in the box? Extra pairs, wrong items (optional)">
+        <div class="bc-actions">
+          <button type="button" class="primary" id="bcSubmit" ${done < boxState.items.length ? "disabled" : ""}>Check in box</button>
+          <button type="button" id="bcAllOk">All in box ✅</button>
+          <button type="button" id="bcClose">Cancel</button>
+        </div>
+        <div class="bc-result" id="bcResult"></div>`;
+
+      boxCheck.querySelectorAll("button[data-r]").forEach((b) => b.addEventListener("click", () => {
+        const it = boxState.items[+b.dataset.i]; it.result = b.dataset.r; renderBox();
+      }));
+      boxCheck.querySelectorAll("select[data-i]").forEach((sel) => sel.addEventListener("change", () => {
+        const it = boxState.items[+sel.dataset.i]; it.result = sel.value; renderBox();
+      }));
+      boxCheck.querySelectorAll("input[data-n]").forEach((inp) => inp.addEventListener("input", () => {
+        boxState.items[+inp.dataset.n].note = inp.value;
+      }));
+      document.getElementById("bcAllOk").onclick = () => { boxState.items.forEach((i) => { if (!i.result) i.result = "ok"; }); renderBox(); };
+      document.getElementById("bcClose").onclick = () => { boxState = null; renderBox(); scanInput.focus(); };
+      document.getElementById("bcSubmit").onclick = submitBox;
+    }
+
+    async function submitBox() {
+      const btn = document.getElementById("bcSubmit");
+      const out = document.getElementById("bcResult");
+      const missingNote = boxState.items.find((i) => i.result !== "ok" && !i.note.trim());
+      if (missingNote && !confirm(`${missingNote.order_id} has no note. Check in anyway?`)) return;
+      btn.disabled = true; out.textContent = "Checking in…";
+      try {
+        const res = await fetch("/api/inbound-batch/check", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            tracking_number: boxState.tracking,
+            box_note: document.getElementById("bcBoxNote").value,
+            items: boxState.items.map((i) => ({ order_record_id: i.order_record_id, result: i.result, note: i.note }))
+          })
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.details || data.error || "Failed");
+        const lines = data.results.map((r) => `${r.ok ? "✔" : "✖"} ${r.order_id}: ${r.note}`);
+        out.textContent = lines.join("\n");
+        const bad = data.results.filter((r) => !r.ok).length;
+        showToast(bad ? `${bad} pair(s) need attention - see the list.` : "Box checked in.", bad ? "error" : "success", "Inbound box");
+        btn.textContent = "Done";
+      } catch (err) {
+        out.textContent = err.message; btn.disabled = false;
+        showToast(err.message, "error", "Error");
+      }
+    }
+
     async function processScan(trackingNumber) {
       try {
         const res = await fetch("/api/receive-parcel", {
@@ -667,7 +787,10 @@
           throw new Error(data.details || data.error || "Failed to receive parcel");
         }
 
-        if (data.no_match) {
+        if (data.flow_type === "inbound_batch_checklist") {
+          showBoxChecklist(data);
+          showToast(`Box with ${data.items.length} pair(s): tick off every pair below.`, "success", "Inbound box");
+        } else if (data.no_match) {
           currentManualTrackingNumber = data.tracking_number || trackingNumber;
           showToast(data.message, "error", "No Order Found");
           manualSellerSelect.focus();
@@ -709,6 +832,7 @@
         target === manualSkuInput ||
         target === manualSizeInput ||
         target.closest?.(".manual-card") ||
+        target.closest?.(".box-check") ||
         target.closest?.(".toast") ||
         target.closest?.(".home-button");
     

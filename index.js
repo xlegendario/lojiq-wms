@@ -4252,6 +4252,7 @@ app.post("/api/receive-parcel", async (req, res) => {
           "Inbound Tracking Number",
           "Inbound Status",
           "Inbound Batch",
+          "Linked Inventory Unit",
           "Marketplace"
         ],
         filterByFormula: `OR(
@@ -4278,54 +4279,42 @@ app.post("/api/receive-parcel", async (req, res) => {
     );
 
     /*
-     * NEW - an inbound batch box holds several orders on one tracking.
+     * NEW - an inbound box: the checklist comes first.
      *
-     * Each is received and sent on exactly as a single one is below; the
-     * answer lists them all, so whoever scanned sees what should be in the
-     * box and what could not get its label.
+     * A box holds several orders on one tracking (or one order that went in
+     * a named batch). Nothing is received on the scan itself: the answer is
+     * the list of pairs that should be in the box, and the warehouse ticks
+     * each one off on Receive Parcels - in the box, missing, or in the box
+     * with a problem (damaged, flawed, wrong size...). Only then does
+     * POST /api/inbound-batch/check receive the pairs and fetch their labels.
      */
-    if (arrivedForOrders.length > 1) {
-      const results = [];
+    if (arrivedForOrders.length > 1 || arrivedForOrders.some((r) => asText(r.fields["Inbound Batch"]))) {
+      const open = arrivedForOrders.filter((r) => asText(r.fields["Inbound Status"]) !== "Received");
 
-      for (const record of arrivedForOrders) {
-        const orderId = asText(record.fields["Order ID"]) || record.id;
-        const deadStatus = asText(record.fields["Fulfillment Status"]);
-
-        await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(record.id, {
-          "Inbound Status": "Received"
-        });
-
-        if (["Cancelled", "Returned"].includes(deadStatus)) {
-          results.push({ order_id: orderId, ok: false, note: `${deadStatus} - scan this pair under Returns` });
-          continue;
-        }
-
-        const fetched = await callPortal("/api/internal/marketplace/label-after-arrival", {
-          order_record_id: record.id
-        }).catch((error) => ({ ok: false, error: error.message }));
-
-        results.push({
-          order_id: orderId,
-          ok: fetched?.ok !== false,
-          note: fetched?.ok === false ? `label failed: ${fetched.error || "unknown"}` : "label ready"
+      if (!open.length) {
+        return res.status(200).json({
+          message: `Box ${trackingNumber} was already checked in: all ${arrivedForOrders.length} pair(s) are Received.`,
+          exists: true
         });
       }
 
-      const failed = results.filter((r) => !r.ok);
-
       return res.status(200).json({
-        message:
-          `Box with ${results.length} pairs received (${asText(arrivedForOrders[0].fields["Inbound Batch"]) || trackingNumber}): ` +
-          results.map((r) => `${r.order_id} ${r.note}`).join("; "),
+        flow_type: "inbound_batch_checklist",
         exists: true,
-        flow_type: "inbound_batch",
-        matched_unfulfilled_order: true,
-        order_ids: results.map((r) => r.order_id),
-        results,
-        label_ready: failed.length === 0
+        tracking_number: trackingNumber,
+        batch: asText(arrivedForOrders[0].fields["Inbound Batch"]),
+        items: arrivedForOrders.map((r) => ({
+          order_record_id: r.id,
+          order_id: asText(r.fields["Order ID"]),
+          product_name: asText(r.fields["Product Name"]),
+          sku: asText(r.fields["SKU"]),
+          size: asText(r.fields["Size"]),
+          channel: asText(r.fields["Marketplace"]) || asText(r.fields["Store Name"]),
+          cancelled: ["Cancelled", "Returned"].includes(asText(r.fields["Fulfillment Status"])),
+          received: asText(r.fields["Inbound Status"]) === "Received"
+        }))
       });
     }
-
     const arrivedForOrder = arrivedForOrders[0];
 
     if (arrivedForOrder) {
@@ -6397,6 +6386,131 @@ app.post("/api/inbound-batch/label", async (req, res) => {
   } catch (err) {
     console.error("inbound-batch label failed:", err);
     return res.status(err.statusCode || 500).json({ error: err.message });
+  }
+});
+
+/*
+ * NEW - the box checklist, ticked off.
+ *
+ * items: [{ order_record_id, result, note }], result one of
+ *   "ok"       - in the box: Received, and the buyer's label is fetched
+ *   "missing"  - not in the box: stays on its way, flagged on the order and
+ *                the pair (Issue Status Troubled) so we know whom to ask
+ *   a problem  - in the box but not sellable as sold: Damaged, Flawed, Worn,
+ *                Wrong SKU, Wrong Size, Incomplete, Fake. Received, NO label;
+ *                the pair goes Troubled (Fake: Void) with the problem written
+ *                into Item Condition.
+ * A cancelled order's pair that is in the box is Received without a label:
+ * it is the consignor's stock, in our warehouse.
+ */
+const INBOUND_PROBLEMS = ["Damaged", "Flawed", "Worn", "Wrong SKU", "Wrong Size", "Incomplete", "Fake"];
+
+function inboundConditionWith(note, existing) {
+  const before = asText(existing);
+  if (!note) return before;
+  if (before.startsWith(note)) return before;
+  return before ? `${note} - ${before}` : note;
+}
+
+app.post("/api/inbound-batch/check", async (req, res) => {
+  try {
+    const trackingNumber = asText(req.body?.tracking_number);
+    const items = Array.isArray(req.body?.items) ? req.body.items : [];
+    const boxNote = asText(req.body?.box_note);
+
+    if (!trackingNumber || !items.length) {
+      return res.status(400).json({ error: "tracking_number and items are required" });
+    }
+
+    const today = new Date().toLocaleDateString("nl-NL", { timeZone: "Europe/Amsterdam" });
+    const results = [];
+
+    for (const item of items) {
+      const recordId = asText(item.order_record_id);
+      const result = asText(item.result);
+      const note = asText(item.note);
+
+      const record = await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).find(recordId);
+      const f = record.fields || {};
+      const orderId = asText(f["Order ID"]) || recordId;
+
+      if (asText(f["Inbound Tracking Number"]) !== trackingNumber) {
+        results.push({ order_id: orderId, ok: false, note: "not on this box's tracking - skipped" });
+        continue;
+      }
+
+      const batch = asText(f["Inbound Batch"]) || trackingNumber;
+      const cancelled = ["Cancelled", "Returned"].includes(asText(f["Fulfillment Status"]));
+      const unitId = first(f["Linked Inventory Unit"]);
+      const line = (what) =>
+        `${today} ${batch}: ${what}${note ? ` - ${note}` : ""}${boxNote ? ` [box: ${boxNote}]` : ""}`;
+
+      if (result === "missing") {
+        await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(record.id, { "Inbound Check": line("MISSING from the box") });
+
+        if (unitId) {
+          const unit = await airtable("Inventory Units").find(unitId).catch(() => null);
+          await airtable("Inventory Units")
+            .update(unitId, {
+              "Issue Status": "Troubled",
+              "Item Condition": inboundConditionWith(`Missing from inbound box ${batch} (${today})`, unit?.fields?.["Item Condition"])
+            }, { typecast: true })
+            .catch((e) => console.error(`unit ${unitId}:`, e.message));
+        }
+
+        results.push({ order_id: orderId, ok: true, note: "marked missing" });
+        continue;
+      }
+
+      const problem = INBOUND_PROBLEMS.find((p) => p.toLowerCase() === result.toLowerCase());
+
+      if (result !== "ok" && !problem) {
+        results.push({ order_id: orderId, ok: false, note: `unknown result "${result}"` });
+        continue;
+      }
+
+      await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(record.id, {
+        "Inbound Status": "Received",
+        "Inbound Check": line(problem ? `in the box, ${problem.toUpperCase()}` : cancelled ? "in the box (order was cancelled)" : "OK")
+      });
+
+      if (problem) {
+        if (unitId) {
+          const unit = await airtable("Inventory Units").find(unitId).catch(() => null);
+          await airtable("Inventory Units")
+            .update(unitId, {
+              "Issue Status": "Troubled",
+              "Availability Status": problem === "Fake" ? "Void" : "Troubled",
+              "Item Condition": inboundConditionWith(`${problem}${note ? `: ${note}` : ""} (inbound ${batch}, ${today})`, unit?.fields?.["Item Condition"])
+            }, { typecast: true })
+            .catch((e) => console.error(`unit ${unitId}:`, e.message));
+        }
+
+        results.push({ order_id: orderId, ok: true, note: `${problem}: held, no label` });
+        continue;
+      }
+
+      if (cancelled) {
+        results.push({ order_id: orderId, ok: true, note: "order cancelled: pair is consignor stock here, no label" });
+        continue;
+      }
+
+      const fetched = await callPortal("/api/internal/marketplace/label-after-arrival", { order_record_id: record.id })
+        .catch((error) => ({ ok: false, error: error.message }));
+
+      results.push({
+        order_id: orderId,
+        ok: fetched?.ok !== false,
+        note: fetched?.ok === false ? `received, label failed: ${fetched.error || "unknown"}` : fetched?.already ? "received, label already there" : "received, label ready"
+      });
+    }
+
+    console.log(`📦 box ${trackingNumber} checked:`, results.map((r) => `${r.order_id} ${r.note}`).join("; "));
+
+    return res.json({ ok: true, results });
+  } catch (error) {
+    console.error("inbound-batch check failed:", error);
+    return res.status(500).json({ error: "Failed to check in the box", details: error.message });
   }
 });
 
