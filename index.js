@@ -5915,15 +5915,31 @@ async function parcelSiblingOrders({ orderRecord, orderFields, toWarehouse = fal
  * two pairs posts two boxes carrying the same number, and the second one is
  * lost the moment it leaves his hands.
  */
+/*
+ * NEW - the Discord label link goes through us.
+ *
+ * Ready to Ship on the dashboard splits into Unpacked and Packed, and a
+ * label opened from Discord has to count as printed too. The link points
+ * at /label-open with the tracking number; that marks the pairs and sends
+ * the seller on to the PDF.
+ */
+function trackedLabelUrl(labelUrl, trackingNumber) {
+  const base = asText(APP_PUBLIC_BASE_URL).replace(/\/+$/, "");
+  if (!base || !asText(trackingNumber) || !asText(labelUrl)) return labelUrl;
+
+  return `${base}/label-open?t=${encodeURIComponent(asText(trackingNumber))}&u=${encodeURIComponent(asText(labelUrl))}`;
+}
+
 function labelEmbedDescription({
   items,
   orderId,
   trackingNumber,
-  labelUrl,
+  labelUrl: rawLabelUrl,
   productName,
   sku,
   size
 }) {
+  const labelUrl = trackedLabelUrl(rawLabelUrl, trackingNumber);
   const pairs =
     Array.isArray(items) && items.length
       ? items
@@ -7444,6 +7460,68 @@ async function labelDestination(record, { skipOrderChannel = false, forNotice = 
 
   return { channelId, discordUserId, storeSeller: isStoreSellerRecord(sellerRecord), markLabelOk: false };
 }
+
+/*
+ * NEW - a seller opened his label from Discord.
+ *
+ * Every pair on that tracking number gets Label Printed At (once), so it
+ * shows under Packed. The PDF it sends him to is the one on the order; the
+ * u parameter is only used when it is one of our own R2 files, so this is
+ * no open redirect.
+ */
+app.get("/label-open", async (req, res) => {
+  const tracking = asText(req.query.t);
+  const given = asText(req.query.u);
+  let target = "";
+
+  try {
+    if (tracking) {
+      const orders = await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE)
+        .select({
+          fields: ["Shipping Label URL (Permanent)", "Shipping Label", "Linked Inventory Unit"],
+          filterByFormula: `TRIM({Tracking Number} & '') = '${escapeFormulaValue(tracking)}'`,
+          maxRecords: 20
+        })
+        .all();
+
+      for (const order of orders) {
+        const f = order.fields || {};
+        const url =
+          asText(f["Shipping Label URL (Permanent)"]) ||
+          (Array.isArray(f["Shipping Label"]) && f["Shipping Label"][0]?.url) ||
+          "";
+        if (!target && url && (!given || url === given)) target = url;
+      }
+
+      if (!target && orders.length) {
+        const f = orders[0].fields || {};
+        target = asText(f["Shipping Label URL (Permanent)"]) || "";
+      }
+
+      const unitIds = [...new Set(orders.flatMap((o) => o.fields?.["Linked Inventory Unit"] || []))];
+      const now = new Date().toISOString();
+
+      for (const unitId of unitIds) {
+        const unit = await airtable(AIRTABLE_INVENTORY_UNITS_TABLE).find(unitId).catch(() => null);
+        if (unit && !unit.fields?.["Label Printed At"]) {
+          await airtable(AIRTABLE_INVENTORY_UNITS_TABLE)
+            .update(unitId, { "Label Printed At": now })
+            .catch((error) => console.error(`label-open: could not mark ${unitId}:`, error.message));
+        }
+      }
+    }
+  } catch (error) {
+    console.error("label-open failed:", error.message);
+  }
+
+  if (!target && given && R2_PUBLIC_BASE_URL && given.startsWith(`${R2_PUBLIC_BASE_URL}/`)) {
+    target = given;
+  }
+
+  if (!target) return res.status(404).send("Label not found");
+
+  return res.redirect(302, target);
+});
 
 app.post("/send-label-to-channel", async (req, res) => {
   try {
