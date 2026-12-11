@@ -49,7 +49,12 @@ export function phoneE164(raw, country) {
   return prefix ? `+${prefix}${digits.replace(/^0/, "")}` : digits;
 }
 
-export function sellerReturnAddress(fields) {
+/*
+ * The seller's address as sender, with OUR phone number and e-mail: we have
+ * no phone number for most sellers and UPS wants one, and questions about
+ * the parcel should come to us anyway. `contact` is the warehouse address.
+ */
+export function sellerReturnAddress(fields, contact = {}) {
   const country = text(fields["Country Code"]).toUpperCase();
   const { street, number } = splitStreet(fields["Address"]);
   const name = text(fields["Full Name"]) || text(fields["Company Name"]);
@@ -76,8 +81,8 @@ export function sellerReturnAddress(fields) {
     postal_code: text(fields["Zipcode"]),
     city: text(fields["City"]),
     country_code: country,
-    phone_number: phoneE164(fields["Phone"], country),
-    email: text(fields["Email"]) || undefined
+    phone_number: phoneE164(contact.phone, contact.country || "NL") || phoneE164(fields["Phone"], country),
+    email: text(contact.email) || text(fields["Email"]) || undefined
   };
 }
 

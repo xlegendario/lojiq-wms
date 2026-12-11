@@ -6440,7 +6440,7 @@ app.post("/api/inbound-batch/label", async (req, res) => {
     });
 
     const made = await labels.createReturnLabel({
-      from: sellerReturnAddress(seller.fields),
+      from: sellerReturnAddress(seller.fields, warehouseAddress()),
       to: warehouseReturnAddress(warehouseAddress()),
       weightKg,
       orderNumber: batchCode,
