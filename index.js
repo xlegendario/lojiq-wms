@@ -7313,7 +7313,7 @@ app.post("/api/request-label", async (req, res) => {
  *
  * Returns { skipped } when the label is for us and goes nowhere.
  */
-async function labelDestination(record, { skipOrderChannel = false } = {}) {
+async function labelDestination(record, { skipOrderChannel = false, forNotice = false } = {}) {
   const fields = record.fields || {};
 
   /*
@@ -7341,7 +7341,18 @@ async function labelDestination(record, { skipOrderChannel = false } = {}) {
    */
   const labelCarrier = carrierFromTracking(fields["Tracking Number"]);
 
-  if (labelCarrier && !arrivedAtWarehouse(record)) {
+  /*
+   * NEW - a notice about the order is not a label.
+   *
+   * The carrier check holds the label here, but the consignor still has the
+   * pair and is sending it in his inbound batch. A cancel notice must reach
+   * him all the same: BTB1151 (ORD-036798, 11-12-2026) was cancelled by
+   * Nordic, the UPS label had been held for SE-00734, and "nobody to tell"
+   * left him packing a pair for an order that no longer existed. So for a
+   * notice (forNotice) the check is skipped; only a pair already on our
+   * table means there is nobody to tell.
+   */
+  if (labelCarrier && !forNotice && !arrivedAtWarehouse(record)) {
     const check = await callPortal(
       "/api/internal/shipping-route",
       { order_record_id: record.id, label_carrier: labelCarrier },
@@ -7678,7 +7689,7 @@ async function postCancelMessage(record, destination, message, orderId) {
   } catch (error) {
     if (!destination.channelId || destination.storeSeller) throw error;
 
-    const seller = await labelDestination(record, { skipOrderChannel: true }).catch(() => null);
+    const seller = await labelDestination(record, { skipOrderChannel: true, forNotice: true }).catch(() => null);
     if (!seller || seller.skipped || (!seller.channelId && !seller.discordUserId)) throw error;
 
     console.warn(`Cancel message for ${orderId} could not go to channel ${destination.channelId} (${error.message}); sending it to the seller instead.`);
@@ -7702,7 +7713,7 @@ app.post("/send-label-void-to-channel", async (req, res) => {
     // The label to the buyer is dead whatever happens next.
     const sendcloud = await cancelSendcloudLabel(fields["Tracking Number"]).catch((error) => ({ cancelled: false, error: error.message }));
 
-    const destination = await labelDestination(record);
+    const destination = await labelDestination(record, { forNotice: true });
 
     if (destination.skipped) {
       return res.json({ ok: true, told: false, skipped: destination.skipped, sendcloud });
@@ -7798,7 +7809,7 @@ app.post("/api/internal/order-decision", async (req, res) => {
       };
     }
 
-    const destination = await labelDestination(record);
+    const destination = await labelDestination(record, { forNotice: true });
 
     if (destination.skipped) {
       return res.json({ ok: true, told: false, skipped: destination.skipped, sendcloud, label });
