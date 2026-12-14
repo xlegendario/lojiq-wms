@@ -5801,7 +5801,13 @@ function warehouseAddress() {
     city: asText(WAREHOUSE_CITY),
     postalCode: asText(WAREHOUSE_POSTCODE),
     country: asText(WAREHOUSE_COUNTRY).toUpperCase(),
-    email: asText(WAREHOUSE_EMAIL),
+    // Sendcloud refuses a UPS return without an e-mail on our side
+    // ("Email is required for this shipment", Rares 14-12-2026), and
+    // WAREHOUSE_EMAIL is not set on Render.
+    email:
+      asText(WAREHOUSE_EMAIL) ||
+      asText(process.env.SENDCLOUD_PARTNER_FALLBACK_EMAIL) ||
+      "info@kickzcaviar.nl",
     phone: asText(WAREHOUSE_PHONE)
   };
 }
