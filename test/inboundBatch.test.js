@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { splitStreet, phoneE164, sellerReturnAddress, createInboundBatchLabels } from "../src/inboundBatch.js";
+import { splitStreet, phoneE164, sellerReturnAddress, createInboundBatchLabels, pickReturnOption } from "../src/inboundBatch.js";
 
 test("street and house number from the one-line address", () => {
   assert.deepEqual(splitStreet("Georgevici Vasile 8"), { street: "Georgevici Vasile", number: "8" });
@@ -44,4 +44,15 @@ test("one return, then the parcel's tracking and label", async () => {
   });
   assert.equal(made.trackingNumber, "1ZTEST");
   assert.equal(made.pdf.length, 4);
+});
+
+test("a labelless return is never picked", () => {
+  const options = [
+    { code: "ups:standard/return,kg=0-70,labelless", name: "UPS Standard Return - labelless" },
+    { code: "ups:express/return,kg=0-70,print_label", name: "UPS Express Return" },
+    { code: "ups:standard/return,kg=0-70,print_label", name: "UPS Standard Return" }
+  ];
+  assert.equal(pickReturnOption(options).code, "ups:standard/return,kg=0-70,print_label");
+  assert.equal(pickReturnOption([{ code: "x", name: "y", functionalities: { labelless: true } }]), null);
+  assert.equal(pickReturnOption([options[0]]), null);
 });

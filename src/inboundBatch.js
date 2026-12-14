@@ -100,6 +100,27 @@ export function warehouseReturnAddress(w) {
   };
 }
 
+/*
+ * Which return option to buy. Never a "labelless" one: that gives the seller
+ * a barcode to have the label printed at a UPS Access Point instead of a
+ * label (Rares and Levi, 14-12-2026). Standard over express, and an option
+ * that says it prints a label over one that does not say.
+ */
+export function pickReturnOption(options = []) {
+  const usable = options.filter((o) => {
+    if (!o || o.functionalities?.returns === false) return false;
+    if (o.functionalities?.labelless === true) return false;
+    return !/labell?ess/i.test(`${o.code} ${o.name}`);
+  });
+
+  const score = (o) => {
+    const label = `${o.code} ${o.name}`;
+    return (/standard/i.test(label) ? 2 : 0) + (/print_label|live_rates/i.test(label) ? 1 : 0);
+  };
+
+  return usable.sort((a, b) => score(b) - score(a))[0] || null;
+}
+
 export function createInboundBatchLabels({ authHeader, fetchImpl = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), optionCode = "" }) {
   async function call(method, url, body) {
     const res = await fetchImpl(url, {
@@ -134,13 +155,11 @@ export function createInboundBatchLabels({ authHeader, fetchImpl = fetch, sleep 
       parcels: [{ weight: { value: String(weightKg), unit: "kg" } }]
     });
 
-    const options = (data.data || []).filter((o) => o?.functionalities?.returns !== false);
+    const pick = pickReturnOption(data.data || []);
 
-    if (!options.length) {
-      throw new Error(`Sendcloud offers no ${carrier.toUpperCase()} return option from ${fromCountry} to ${toCountry}`);
+    if (!pick) {
+      throw new Error(`Sendcloud offers no printable ${carrier.toUpperCase()} return label from ${fromCountry} to ${toCountry}`);
     }
-
-    const pick = options.find((o) => /standard/i.test(`${o.code} ${o.name}`)) || options[0];
 
     return { code: pick.code, contract: pick.contract?.id ?? null, name: pick.name };
   }
