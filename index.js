@@ -7,6 +7,7 @@ import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
 import { PDFDocument } from "pdf-lib";
 import returnsRouter from "./src/routes/returns.js";
 import { createInboundBatchLabels, sellerReturnAddress, warehouseReturnAddress } from "./src/inboundBatch.js";
+import { labelState, matchExpectedPairs, sortExpectedPairs } from "./src/expectedPairs.js";
 
 dotenv.config();
 
@@ -3551,6 +3552,78 @@ app.get("/api/inbound-parties", async (_req, res) => {
   }
 });
 
+// What a barcode is: { found, gtin, sku, size, source, reason }. Shared by the
+// product lookup and the shoe-box scan on Receive Parcels.
+async function lookupProductByBarcode(gtin) {
+  const isBarcode = /^\d{8,14}$/.test(gtin.replace(/\s+/g, ""));
+
+  /*
+   * Cheapest first, all at once: the barcode table in Supabase, then Stock
+   * Levels, then earlier intake. Only when none of them knows the box is
+   * StockX asked, because that is the one call that takes a second.
+   *
+   * A failure of the quick portal check is not fatal - Airtable may still
+   * know the barcode, and StockX gets its own try below.
+   */
+  const [catalog, stockLevel, incoming] = await Promise.all([
+    isBarcode
+      ? callPortal("/api/internal/lookup-barcode", { barcode: gtin, stockx: false }, { timeoutMs: 8000 })
+          .catch((err) => {
+            console.error("lookup-product: quick portal check failed:", err.message);
+            return null;
+          })
+      : null,
+    findStockLevelByGTIN(gtin),
+    findIncomingStockByGTIN(gtin)
+  ]);
+
+  const answer = (sku, size, source, extra = {}) =>
+    ({ found: true, gtin, sku: asText(sku), size: asText(size), source, ...extra });
+
+  if (catalog?.found) {
+    return answer(catalog.sku, catalog.size, "bol_barcodes", {
+      alternatives: catalog.alternatives || []
+    });
+  }
+
+  if (stockLevel) {
+    return answer(stockLevel.fields?.["SKU"], stockLevel.fields?.["Size"], "stock_levels");
+  }
+
+  if (incoming) {
+    return answer(incoming.fields?.["SKU"], incoming.fields?.["Size"], "incoming_stock");
+  }
+
+  let reason = "not_found";
+
+  if (isBarcode) {
+    try {
+      const fromStockx = await callPortal("/api/internal/lookup-barcode", { barcode: gtin });
+
+      if (fromStockx.found) {
+        return answer(fromStockx.sku, fromStockx.size, fromStockx.source || "stockx", {
+          alternatives: fromStockx.alternatives || []
+        });
+      }
+
+      reason = fromStockx.reason || "not_found";
+    } catch (err) {
+      console.error("lookup-product: StockX lookup failed:", err.message);
+      reason = "lookup_failed";
+    }
+  }
+
+  return {
+    found: false,
+    gtin,
+    sku: "",
+    size: "",
+    source: null,
+    // "lookup_failed" means try again; "not_found" means type it in.
+    reason: reason === "lookup_failed" ? "lookup_failed" : "not_found"
+  };
+}
+
 app.post("/api/lookup-product", async (req, res) => {
   try {
     const gtin = asText(req.body?.gtin);
@@ -3559,79 +3632,256 @@ app.post("/api/lookup-product", async (req, res) => {
       return res.status(400).json({ error: "Missing gtin" });
     }
 
-    const isBarcode = /^\d{8,14}$/.test(gtin.replace(/\s+/g, ""));
-
-    /*
-     * Cheapest first, all at once: the barcode table in Supabase, then Stock
-     * Levels, then earlier intake. Only when none of them knows the box is
-     * StockX asked, because that is the one call that takes a second.
-     *
-     * A failure of the quick portal check is not fatal - Airtable may still
-     * know the barcode, and StockX gets its own try below.
-     */
-    const [catalog, stockLevel, incoming] = await Promise.all([
-      isBarcode
-        ? callPortal("/api/internal/lookup-barcode", { barcode: gtin, stockx: false }, { timeoutMs: 8000 })
-            .catch((err) => {
-              console.error("lookup-product: quick portal check failed:", err.message);
-              return null;
-            })
-        : null,
-      findStockLevelByGTIN(gtin),
-      findIncomingStockByGTIN(gtin)
-    ]);
-
-    const answer = (sku, size, source, extra = {}) =>
-      res.status(200).json({ found: true, gtin, sku: asText(sku), size: asText(size), source, ...extra });
-
-    if (catalog?.found) {
-      return answer(catalog.sku, catalog.size, "bol_barcodes", {
-        alternatives: catalog.alternatives || []
-      });
-    }
-
-    if (stockLevel) {
-      return answer(stockLevel.fields?.["SKU"], stockLevel.fields?.["Size"], "stock_levels");
-    }
-
-    if (incoming) {
-      return answer(incoming.fields?.["SKU"], incoming.fields?.["Size"], "incoming_stock");
-    }
-
-    let reason = "not_found";
-
-    if (isBarcode) {
-      try {
-        const fromStockx = await callPortal("/api/internal/lookup-barcode", { barcode: gtin });
-
-        if (fromStockx.found) {
-          return answer(fromStockx.sku, fromStockx.size, fromStockx.source || "stockx", {
-            alternatives: fromStockx.alternatives || []
-          });
-        }
-
-        reason = fromStockx.reason || "not_found";
-      } catch (err) {
-        console.error("lookup-product: StockX lookup failed:", err.message);
-        reason = "lookup_failed";
-      }
-    }
-
-    return res.status(200).json({
-      found: false,
-      gtin,
-      sku: "",
-      size: "",
-      source: null,
-      // "lookup_failed" means try again; "not_found" means type it in.
-      reason: reason === "lookup_failed" ? "lookup_failed" : "not_found"
-    });
+    return res.status(200).json(await lookupProductByBarcode(gtin));
   } catch (error) {
     console.error("lookup-product failed:", error);
     return res.status(500).json({
       error: "Failed to lookup product",
       details: error.message
     });
+  }
+});
+
+/*
+ * Receive Parcels: scan the shoe box instead of typing SKU and size.
+ *
+ * The list is every open order whose pair comes from a warehouse seller (the
+ * same sellers as Manual Stock Input). Read once and kept for half a minute,
+ * so a carton of forty pairs does not read it forty times; the request below
+ * always reads the order itself again before it does anything.
+ */
+const EXPECTED_PAIRS_TTL_MS = 30000;
+let expectedPairsCache = { at: 0, rows: null };
+
+async function warehouseSellerByRecordId() {
+  const entries = await Promise.all(
+    MANUAL_STOCK_SELLER_CODES.map(async (code) => [await sellerRecordIdForCode(code), code])
+  );
+  return new Map(entries.filter(([id]) => id));
+}
+
+const EXPECTED_PAIR_FIELDS = [
+  "Order ID",
+  "Order Date",
+  "Fulfillment Status",
+  "Client",
+  "Shopify Order Number",
+  "Store Name",
+  "Product Name",
+  "SKU",
+  "Size",
+  "Picture",
+  "Linked Inventory Unit",
+  "Linked Seller ID",
+  "Claimed Seller ID",
+  "Shipping Label",
+  "Tracking Number",
+  "Marketplace"
+];
+
+function warehouseSellerOfOrder(fields, sellers) {
+  for (const [recordId, code] of sellers) {
+    if (manualSellerMatchesOrder(fields, code, recordId)) return code;
+  }
+  return "";
+}
+
+function expectedPairRow(record, sellerCode) {
+  const f = record.fields || {};
+  const picture = Array.isArray(f["Picture"]) ? f["Picture"][0] : null;
+  const row = {
+    order_record_id: record.id,
+    order_id: asText(f["Order ID"]),
+    order_date: asText(f["Order Date"]),
+    shopify_order_number: asText(f["Shopify Order Number"]),
+    channel: asText(f["Marketplace"]) || asText(first(f["Store Name"])),
+    product_name: asText(f["Product Name"]),
+    sku: asText(f["SKU"]),
+    size: asText(f["Size"]),
+    image_url: asText(picture?.thumbnails?.large?.url || picture?.url),
+    seller_id: sellerCode,
+    status: asText(f["Fulfillment Status"]),
+    tracking_number: asText(f["Tracking Number"]),
+    has_label: Array.isArray(f["Shipping Label"]) && f["Shipping Label"].length > 0
+  };
+  return { ...row, ...labelState(row) };
+}
+
+async function loadExpectedPairs() {
+  if (expectedPairsCache.rows && Date.now() - expectedPairsCache.at < EXPECTED_PAIRS_TTL_MS) {
+    return expectedPairsCache.rows;
+  }
+
+  const [sellers, records] = await Promise.all([
+    warehouseSellerByRecordId(),
+    airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE)
+      .select({
+        fields: EXPECTED_PAIR_FIELDS,
+        filterByFormula: `AND(
+          ARRAYJOIN({Linked Inventory Unit}) != '',
+          OR(
+            {Fulfillment Status} = 'Allocated',
+            {Fulfillment Status} = 'Awaiting Label',
+            {Fulfillment Status} = 'Label Error',
+            {Fulfillment Status} = 'Requested Label',
+            {Fulfillment Status} = 'Claim Processing',
+            AND(
+              {Fulfillment Status} = 'Ready to Ship',
+              OR(TRIM({Shipping Status} & '') = '', {Shipping Status} = 'Pending')
+            )
+          )
+        )`
+      })
+      .all()
+  ]);
+
+  const rows = records
+    .map((record) => expectedPairRow(record, warehouseSellerOfOrder(record.fields || {}, sellers)))
+    .filter((row) => row.seller_id);
+
+  expectedPairsCache = { at: Date.now(), rows };
+  learnExpectedBarcodes(rows);
+  return rows;
+}
+
+/*
+ * The barcodes of every SKU we are waiting for, fetched before the box is
+ * here. Two thirds of a carton from SE-00455 was unknown to our barcode table
+ * (15-12-2026), and each of those scans would wait on StockX. One SKU at a
+ * time with a pause, since the StockX key is shared; the portal answers at
+ * once for a SKU it already has. Each SKU once per run of this service.
+ */
+const barcodesAskedFor = new Set();
+let learningExpectedBarcodes = false;
+
+async function learnExpectedBarcodes(rows) {
+  if (learningExpectedBarcodes) return;
+  learningExpectedBarcodes = true;
+
+  try {
+    for (const row of rows) {
+      const sku = row.sku.toUpperCase();
+      if (!row.requestable || !sku || barcodesAskedFor.has(sku)) continue;
+      barcodesAskedFor.add(sku);
+
+      const answer = await callPortal("/api/internal/learn-barcodes", { sku }, { timeoutMs: 40000 }).catch((error) => {
+        console.error("learn-barcodes failed:", { sku, error: error.message });
+        barcodesAskedFor.delete(sku);
+        return null;
+      });
+
+      // The portal does not answer or StockX is busy: leave it for later.
+      if (!answer || answer.reason === "lookup_failed") return;
+      if (!answer.already_known) await new Promise((resolve) => setTimeout(resolve, 2000));
+    }
+  } finally {
+    learningExpectedBarcodes = false;
+  }
+}
+
+app.post("/api/expected-pairs", async (req, res) => {
+  try {
+    const barcode = asText(req.body?.barcode).replace(/\s+/g, "");
+    const typedSku = asText(req.body?.sku);
+
+    if (!barcode && !typedSku) {
+      const rows = await loadExpectedPairs();
+      return res.json({ ok: true, pairs: sortExpectedPairs(rows.filter((row) => row.requestable)) });
+    }
+
+    const [rows, product] = await Promise.all([
+      loadExpectedPairs(),
+      barcode ? lookupProductByBarcode(barcode) : { found: true, sku: typedSku, size: "" }
+    ]);
+
+    if (!product.found) {
+      return res.json({ ok: true, found: false, reason: product.reason });
+    }
+
+    return res.json({
+      ok: true,
+      found: true,
+      sku: product.sku,
+      size: product.size,
+      ...matchExpectedPairs(rows, [product, ...(product.alternatives || [])])
+    });
+  } catch (error) {
+    console.error("expected-pairs failed:", error);
+    return res.status(500).json({ error: "Failed to look up the expected pairs", details: error.message });
+  }
+});
+
+// One request per order at a time: a double click must not ask a store twice.
+const pairLabelsInFlight = new Set();
+
+/*
+ * The pair is on the table: receive it and get its label, by the road its
+ * order needs - ask the store, make it ourselves (Labels On Contract), or
+ * fetch it from the marketplace.
+ */
+app.post("/api/expected-pairs/request-label", async (req, res) => {
+  const recordId = asText(req.body?.order_record_id);
+
+  if (!/^rec[A-Za-z0-9]{14}$/.test(recordId)) {
+    return res.status(400).json({ error: "Missing or invalid order_record_id" });
+  }
+
+  if (pairLabelsInFlight.has(recordId)) {
+    return res.status(409).json({ error: "This label is already being requested" });
+  }
+
+  pairLabelsInFlight.add(recordId);
+
+  try {
+    const orderRecord = await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).find(recordId);
+    const fields = orderRecord.fields || {};
+    const sellerCode = warehouseSellerOfOrder(fields, await warehouseSellerByRecordId());
+    const row = expectedPairRow(orderRecord, sellerCode);
+
+    if (!sellerCode || !first(fields["Linked Inventory Unit"])) {
+      return res.status(409).json({ error: `${row.order_id} is not a pair from a warehouse seller` });
+    }
+
+    if (!row.requestable) {
+      return res.status(409).json({ error: `${row.order_id}: ${row.state}` });
+    }
+
+    const marketplace = asText(fields["Marketplace"]);
+
+    /*
+     * Received, so the shipping rules see a pair in Huizen: no label limited
+     * to what the seller's own country can post, and the label stays here
+     * instead of going to the seller. Not for SE-00469, whose pairs are
+     * scanned in the Italian warehouse.
+     */
+    if (sellerCode !== "SE-00469") {
+      await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(recordId, { "Inbound Status": "Received" }, { typecast: true });
+    }
+
+    try {
+      if (marketplace && marketplace !== "Woovin") {
+        // label-after-arrival only knows Woovin and inbound batches; every
+        // other marketplace has its label behind the ordinary request.
+        await callPortal("/api/consignment/request-label", { order_record_id: recordId }, { timeoutMs: 90000 });
+      } else {
+        const result = await sendLabelRequestForUnfulfilledOrder(orderRecord);
+        if (result?.batched) throw new Error("the shipping rules sent this order to an inbound batch, so no label was requested");
+      }
+    } catch (error) {
+      // A store order can already say Requested Label while the question was
+      // never posted. Label Error is the truth, and can be tried again.
+      if (!marketplace) await markUnfulfilledOrderLabelError(recordId, error.message).catch(() => {});
+      throw error;
+    }
+
+    console.log(`📦 ${row.order_id} (${sellerCode}) received by shoe box, label requested`);
+    return res.json({ ok: true, order_id: row.order_id, channel: row.channel });
+  } catch (error) {
+    console.error(`expected-pairs label ${recordId} failed:`, error.message);
+    return res.status(500).json({ error: "The label could not be requested", details: error.message });
+  } finally {
+    pairLabelsInFlight.delete(recordId);
+    expectedPairsCache = { at: 0, rows: null };
   }
 });
 
@@ -4636,7 +4886,7 @@ app.post("/api/receive-parcel", async (req, res) => {
     // 3. Fallback: no direct Incoming Stock yet.
     // Let the user try Manual Stock Input first.
     return res.status(200).json({
-      message: `No order found for tracking ${trackingNumber}. Use Manual Stock Input below.`,
+      message: `No order found for tracking ${trackingNumber}. Scan the barcode on the shoe box, or use Manual Stock Input below.`,
       exists: false,
       no_match: true,
       tracking_number: trackingNumber

@@ -145,6 +145,31 @@
     .bc-boxnote { width: 100%; box-sizing: border-box; margin-top: 8px; cursor: text; }
     .bc-result { margin-top: 10px; font-size: 13px; white-space: pre-line; }
 
+    .pair-card { max-width: 760px; margin: 24px auto 0; padding: 18px; border-radius: 16px;
+      border: 2px solid var(--primary); background: rgba(47,128,237,0.08); text-align: left; }
+    .pair-card h2 { margin: 0 0 4px; font-size: 20px; }
+    .pair-card .sub { color: var(--muted); font-size: 14px; margin-bottom: 12px; }
+    .pair-search { max-width: none; padding: 12px 14px; font-size: 16px; margin-bottom: 12px; }
+    .pair-row { display: grid; grid-template-columns: 84px 1fr auto; gap: 14px; align-items: center;
+      padding: 10px; border-radius: 12px; border: 1px solid var(--border); margin-bottom: 8px; background: var(--panel); }
+    .pair-row.done { border-color: #27AE60; } .pair-row.failed { border-color: #EB5757; }
+    .pair-pic { width: 84px; height: 64px; object-fit: contain; background: #fff; border-radius: 8px; }
+    .pair-name { font-weight: 700; } .pair-size { font-size: 18px; font-weight: 800; }
+    .pair-meta { color: var(--muted); font-size: 13px; margin-top: 2px; }
+    .pair-error { color: #ff9b95; font-size: 13px; margin-top: 4px; }
+    .pair-state { color: var(--muted); font-size: 13px; font-weight: 700; text-align: right; max-width: 130px; }
+    .pair-row.done .pair-state { color: #6FCF97; }
+    .pair-group { color: var(--muted); font-size: 13px; font-weight: 800; margin: 14px 0 8px; }
+    .pair-row button { font: inherit; font-weight: 800; border: none; border-radius: 10px; padding: 12px 16px; cursor: pointer;
+      background: linear-gradient(135deg, var(--primary), var(--primary-soft)); color: #fff; }
+    .pair-row button:disabled { opacity: 0.6; cursor: default; }
+    .pair-row button.other { background: transparent; border: 1px solid var(--border); color: var(--text); }
+    .link-button { border: none; background: none; color: var(--primary-soft); font: inherit; font-weight: 700; cursor: pointer; padding: 0; text-decoration: underline; }
+    @media (max-width: 700px) {
+      .pair-row { grid-template-columns: 64px 1fr; } .pair-pic { width: 64px; height: 52px; }
+      .pair-action { grid-column: 1 / -1; } .pair-row button { width: 100%; } .pair-state { max-width: none; text-align: left; }
+    }
+
     .manual-card {
       max-width: 640px;
       margin: 28px auto 0;
@@ -418,23 +443,26 @@
   
   <div class="wrap">
     <h1>Receive Parcels</h1>
-    <p class="subtitle">Scan the parcel tracking barcode</p>
+    <p class="subtitle">Scan the parcel label or the barcode on the shoe box</p>
 
     <div class="input-wrap">
       <input
         id="scanInput"
         type="text"
         autofocus
-        placeholder="Scan Tracking Number"
+        placeholder="Scan tracking or shoe box"
         autocomplete="off"
       />
     </div>
 
     <div class="help">
-      Scan a parcel label. If no order is found, use Manual Stock Input below.
+      A shoe box shows the orders that pair can be for, and the label is one click.
+      <button type="button" class="link-button" id="showAllPairs">Show all expected pairs</button>
     </div>
     
     <div class="box-check" id="boxCheck" style="display:none"></div>
+
+    <div class="pair-card" id="pairCard" style="display:none"></div>
 
     <div class="manual-card" id="manualStockCard">
       <div class="manual-title">Manual Stock Input</div>
@@ -773,7 +801,183 @@
       }
     }
 
-    async function processScan(trackingNumber) {
+    /*
+     * Shoe box: the pairs we expect from the warehouse sellers, and one click
+     * to ask for the label. A request runs on its own, so the next box can be
+     * scanned while it does.
+     */
+    const pairCard = document.getElementById("pairCard");
+    let pairState = null;
+    let pairScanNumber = 0;
+    const requested = new Map(); // order record id -> busy | done | error text
+    let requestedCount = 0;
+
+    // UPC-A, EAN-13 or EAN-8 with a correct check digit. 14 digits is DPD.
+    // Same rule as isProductBarcode in src/expectedPairs.js.
+    function isProductBarcode(value) {
+      if (!/^(\d{8}|\d{12}|\d{13})$/.test(value)) return false;
+      const sum = value.slice(0, -1).split("").reverse().reduce((t, d, i) => t + Number(d) * (i % 2 === 0 ? 3 : 1), 0);
+      return (10 - (sum % 10)) % 10 === Number(value.slice(-1));
+    }
+
+    async function postJson(url, body) {
+      const res = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.details || data.error || `The server answered ${res.status}`);
+      return data;
+    }
+
+    function pairRow(p, other) {
+      const state = requested.get(p.order_record_id);
+      const failed = state && state !== "busy" && state !== "done" ? state : "";
+      const action = state === "done"
+        ? `<div class="pair-state">✓ Label requested</div>`
+        : state === "busy"
+          ? `<button type="button" disabled>Requesting…</button>`
+          : p.requestable
+            ? `<button type="button" class="${other ? "other" : ""}" data-pair="${escHtml(p.order_record_id)}">${failed ? "Try again" : "Request label"}</button>`
+            : `<div class="pair-state">${escHtml(p.state)}</div>`;
+      return `<div class="pair-row ${state === "done" ? "done" : failed ? "failed" : ""}">
+        ${p.image_url ? `<img class="pair-pic" src="${escHtml(p.image_url)}" alt="" loading="lazy">` : `<span class="pair-pic" style="opacity:.15"></span>`}
+        <div>
+          <div class="pair-name">${escHtml(p.product_name || p.sku)}</div>
+          <div><span class="pair-size">${escHtml(p.size)}</span> · ${escHtml(p.sku)}</div>
+          <div class="pair-meta">${escHtml(p.channel)}${p.shopify_order_number ? ` · ${escHtml(p.shopify_order_number)}` : ""} · ${escHtml(p.order_id)} · ${escHtml(p.seller_id)}</div>
+          ${failed ? `<div class="pair-error">${escHtml(failed)}</div>` : ""}
+        </div>
+        <div class="pair-action">${action}</div>
+      </div>`;
+    }
+
+    function pairListHtml() {
+      if (pairState.mode === "all") {
+        const words = pairState.search.toLowerCase().split(/\s+/).filter(Boolean);
+        const shown = pairState.pairs.filter((p) => {
+          const hay = [p.sku, p.size, p.product_name, p.channel, p.shopify_order_number, p.order_id, p.seller_id].join(" ").toLowerCase();
+          return words.every((w) => hay.includes(w) || hay.replace(/[^a-z0-9]/g, "").includes(w.replace(/[^a-z0-9]/g, "") || w));
+        });
+        return shown.map((p) => pairRow(p)).join("") || `<div class="sub">Nothing matches.</div>`;
+      }
+      return pairState.exact.map((p) => pairRow(p)).join("") +
+        (pairState.same_sku.length
+          ? `<div class="pair-group">Same shoe, other size - check the size on the box</div>${pairState.same_sku.map((p) => pairRow(p, true)).join("")}`
+          : "");
+    }
+
+    function drawPairs() {
+      if (!pairState) { pairCard.style.display = "none"; pairCard.innerHTML = ""; return; }
+      pairCard.style.display = "block";
+      pairCard.innerHTML = `
+        <h2>${escHtml(pairState.title)}</h2>
+        <div class="sub">${escHtml(pairState.text)}${requestedCount ? ` ${requestedCount} label(s) requested so far.` : ""}
+          <button type="button" class="link-button" id="pairClose">Close</button></div>
+        ${pairState.mode === "all" ? `<input class="pair-search" id="pairSearch" autocomplete="off" placeholder="Search SKU, size, name or order" value="${escHtml(pairState.search)}">` : ""}
+        <div id="pairList">${pairListHtml()}</div>`;
+    }
+
+    // Only the rows, so typing in the search box keeps its cursor.
+    function drawPairList() {
+      const list = document.getElementById("pairList");
+      if (list && pairState) list.innerHTML = pairListHtml();
+    }
+
+    async function showAllPairs(title, text) {
+      const scan = ++pairScanNumber;
+      const data = await postJson("/api/expected-pairs");
+      if (scan !== pairScanNumber) return;
+      pairState = { mode: "all", title: title || `${data.pairs.length} expected pair(s)`, text: text || "Waiting for a label.", pairs: data.pairs, search: "" };
+      drawPairs();
+      document.getElementById("pairSearch").focus();
+    }
+
+    // True when the scan was dealt with, false when it may be a tracking number.
+    async function showScannedPair(query) {
+      const scan = ++pairScanNumber;
+      const data = await postJson("/api/expected-pairs", query);
+      if (scan !== pairScanNumber) return true;
+      if (!data.found) {
+        if (data.reason !== "lookup_failed") return false;
+        showToast("The barcode lookup did not answer. Scan again.", "error", "Try again");
+        return true;
+      }
+      const total = data.exact.length + data.same_sku.length;
+      if (!total && !query.barcode) return false;
+      const open = data.exact.filter((p) => p.requestable).length;
+      pairState = {
+        mode: "scan", exact: data.exact, same_sku: data.same_sku,
+        title: [data.sku, data.size].filter(Boolean).join(" · "),
+        text: !total ? "No open order expects this pair."
+          : open > 1 ? `${open} orders wait for this pair, the oldest on top.`
+          : open === 1 ? "One order waits for this pair."
+          : data.exact.length ? "This pair needs no label request."
+          : query.barcode ? "No order in this size." : ""
+      };
+      drawPairs();
+      return true;
+    }
+
+    pairCard.addEventListener("input", (event) => {
+      if (event.target.id !== "pairSearch") return;
+      pairState.search = event.target.value;
+      drawPairList();
+    });
+
+    // A box scanned while the cursor is still in the search field.
+    pairCard.addEventListener("keydown", (event) => {
+      if (event.target.id !== "pairSearch" || event.key !== "Enter") return;
+      const value = event.target.value.trim();
+      if (!isProductBarcode(value)) return;
+      event.preventDefault();
+      event.target.value = "";
+      scanInput.focus();
+      handleScan(value);
+    });
+
+    pairCard.addEventListener("click", async (event) => {
+      if (event.target.id === "pairClose") {
+        pairScanNumber++;
+        pairState = null;
+        drawPairs();
+        scanInput.focus();
+        return;
+      }
+      const button = event.target.closest("[data-pair]");
+      if (!button) return;
+      const id = button.dataset.pair;
+      if (requested.get(id) === "busy") return;
+      requested.set(id, "busy");
+      drawPairList();
+      scanInput.focus();
+      try {
+        const data = await postJson("/api/expected-pairs/request-label", { order_record_id: id });
+        requested.set(id, "done");
+        requestedCount++;
+        showToast(`${data.order_id} (${data.channel}): label requested.`, "success", "Received");
+      } catch (error) {
+        requested.set(id, error.message);
+        showToast(error.message, "error", "No label requested");
+      }
+      drawPairList();
+    });
+
+    document.getElementById("showAllPairs").addEventListener("click", () => {
+      showAllPairs().catch((error) => showToast(error.message, "error", "Error"));
+    });
+
+    async function handleScan(value) {
+      const barcode = isProductBarcode(value.replace(/\s+/g, "")) ? value.replace(/\s+/g, "") : "";
+      if (barcode) {
+        try {
+          if (await showScannedPair({ barcode })) return;
+        } catch (error) {
+          showToast(error.message, "error", "Error");
+          return;
+        }
+      }
+      await processScan(value, barcode);
+    }
+
+    async function processScan(trackingNumber, barcode = "") {
       try {
         const res = await fetch("/api/receive-parcel", {
           method: "POST",
@@ -791,9 +995,14 @@
           showBoxChecklist(data);
           showToast(`Box with ${data.items.length} pair(s): tick off every pair below.`, "success", "Inbound box");
         } else if (data.no_match) {
+          if (barcode) {
+            await showAllPairs("Unknown barcode", "We do not know this box yet. Pick the pair below.");
+            return;
+          }
+          // A SKU typed in by hand finds its pairs too.
+          if (await showScannedPair({ sku: trackingNumber })) return;
           currentManualTrackingNumber = data.tracking_number || trackingNumber;
           showToast(data.message, "error", "No Order Found");
-          manualSellerSelect.focus();
         } else if (data.message) {
           showToast(data.message, "success", "Success");
         } else if (data.exists) {
@@ -804,7 +1013,7 @@
       } catch (err) {
         showToast(err.message || "Something went wrong.", "error", "Error");
       } finally {
-        scanInput.focus();
+        if (document.activeElement?.id !== "pairSearch") scanInput.focus();
       }
     }
 
@@ -820,7 +1029,7 @@
       
       const value = normalizeScannedInput(rawValue);
       
-      await processScan(value);
+      await handleScan(value);
     });
 
     document.addEventListener("click", (event) => {
@@ -833,6 +1042,8 @@
         target === manualSizeInput ||
         target.closest?.(".manual-card") ||
         target.closest?.(".box-check") ||
+        target.closest?.(".pair-card") ||
+        target.id === "showAllPairs" ||
         target.closest?.(".toast") ||
         target.closest?.(".home-button");
     
@@ -842,6 +1053,8 @@
     });
     
     loadManualSellers();
+    // Warms the list, and has the barcodes we miss fetched before the scan.
+    postJson("/api/expected-pairs").catch(() => {});
     renderManualSummary();
     scanInput.focus();
 
