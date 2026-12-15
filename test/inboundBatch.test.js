@@ -56,3 +56,15 @@ test("a labelless return is never picked", () => {
   assert.equal(pickReturnOption([{ code: "x", name: "y", functionalities: { labelless: true } }]), null);
   assert.equal(pickReturnOption([options[0]]), null);
 });
+
+test("a return whose label the driver brings is never picked", () => {
+  const options = [
+    { code: "ups:standard/live_rates,return,pickup_return", name: "UPS Standard Return" },
+    { code: "ups:standard/return,kg=0-70,print_label,direct_contract_only", name: "UPS Standard Return" },
+    { code: "ups:standard/live_rates,return", name: "UPS Standard Return" },
+    { code: "ups:standard/return,something_new", name: "UPS Standard Return" }
+  ];
+  assert.equal(pickReturnOption(options).code, "ups:standard/live_rates,return");
+  assert.equal(pickReturnOption([options[0], options[3]]), null);
+  assert.equal(pickReturnOption([options[0], options[1]]).code, options[1].code);
+});

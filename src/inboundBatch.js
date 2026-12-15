@@ -101,24 +101,32 @@ export function warehouseReturnAddress(w) {
 }
 
 /*
- * Which return option to buy. Never a "labelless" one: that gives the seller
- * a barcode to have the label printed at a UPS Access Point instead of a
- * label (Rares and Levi, 14-12-2026). Standard over express, and an option
- * that says it prints a label over one that does not say.
+ * Which return option to buy: only a label the seller prints himself.
+ *
+ * Sendcloud sells variants that look alike and give no label: "labelless"
+ * (a barcode for a UPS Access Point, Rares and Levi 14-12-2026) and
+ * "pickup_return" (the driver brings the label, Rares and Domi 15-12-2026).
+ * So the variants are a list of what is known to print, and anything else in
+ * the code is refused. Standard over express, and live_rates first: that is
+ * the one our hand-made labels use.
  */
+const PRINTABLE_RETURN_PARTS = new Set(["return", "live_rates", "print_label", "direct_contract_only"]);
+
 export function pickReturnOption(options = []) {
+  const partsOf = (o) => text(o.code).toLowerCase().split("/").slice(1).join("/").split(",").filter(Boolean);
+
   const usable = options.filter((o) => {
-    if (!o || o.functionalities?.returns === false) return false;
-    if (o.functionalities?.labelless === true) return false;
-    return !/labell?ess/i.test(`${o.code} ${o.name}`);
+    if (!o || o.functionalities?.returns === false || o.functionalities?.labelless === true) return false;
+    const parts = partsOf(o);
+    return parts.includes("return") && parts.every((part) => PRINTABLE_RETURN_PARTS.has(part) || part.startsWith("kg="));
   });
 
-  const score = (o) => {
-    const label = `${o.code} ${o.name}`;
-    return (/standard/i.test(label) ? 2 : 0) + (/print_label|live_rates/i.test(label) ? 1 : 0);
-  };
+  const score = (o) =>
+    (/standard/i.test(`${o.code} ${o.name}`) ? 4 : 0) +
+    (partsOf(o).includes("live_rates") ? 2 : 0) +
+    (partsOf(o).includes("print_label") ? 1 : 0);
 
-  return usable.sort((a, b) => score(b) - score(a))[0] || null;
+  return usable.sort((x, y) => score(y) - score(x))[0] || null;
 }
 
 export function createInboundBatchLabels({ authHeader, fetchImpl = fetch, sleep = (ms) => new Promise((r) => setTimeout(r, ms)), optionCode = "" }) {
