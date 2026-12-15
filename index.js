@@ -8406,6 +8406,104 @@ app.post("/api/internal/cancel-ping", async (req, res) => {
   }
 });
 
+/*
+ * Whether the carrier really has these parcels, from Sendcloud.
+ *
+ * A label made is not a parcel sent. Only statuses that follow a scan count
+ * as moving; anything unknown is not proof and reads as false. A number
+ * Sendcloud does not know, or a lookup that failed, is null: nobody can say.
+ */
+const SENDCLOUD_MOVING_STATUSES = new Set([
+  "shipment picked up by driver",
+  "en route to sorting center",
+  "at sorting centre",
+  "being sorted",
+  "sorted",
+  "at customs",
+  "parcel en route",
+  "driver en route",
+  "delivery attempt failed",
+  "awaiting customer pickup",
+  "delivered"
+]);
+
+app.post("/api/internal/parcel-status", async (req, res) => {
+  if (!serviceCallAllowed(req)) return res.status(401).json({ error: "Not allowed" });
+
+  const numbers = [...new Set((Array.isArray(req.body?.tracking_numbers) ? req.body.tracking_numbers : []).map(asText).filter(Boolean))];
+
+  if (!numbers.length || numbers.length > 100) return res.status(400).json({ error: "1 to 100 tracking_numbers" });
+
+  const parcels = [];
+
+  for (const tracking of numbers) {
+    try {
+      const found = await fetch(`${SENDCLOUD_PARCELS_URL}?tracking_number=${encodeURIComponent(tracking)}`, {
+        headers: { Authorization: buildBasicAuthHeader(SENDCLOUD_PUBLIC_KEY, SENDCLOUD_SECRET_KEY) },
+        signal: AbortSignal.timeout(15_000)
+      });
+      const body = await found.json().catch(() => ({}));
+
+      if (!found.ok) throw new Error(`Sendcloud lookup ${found.status}`);
+
+      const status = asText((body.parcels || [])[0]?.status?.message);
+
+      parcels.push({
+        tracking,
+        moving: status ? SENDCLOUD_MOVING_STATUSES.has(status.toLowerCase()) : null,
+        status
+      });
+    } catch (error) {
+      parcels.push({ tracking, moving: null, error: error.message });
+    }
+  }
+
+  console.log("parcel-status:", parcels.map((p) => `${p.tracking} ${p.status || p.error || "unknown"}`).join(", "));
+
+  return res.json({ ok: true, parcels });
+});
+
+/*
+ * Us, with a short list of things to look at. Same channel as cancel-ping.
+ * sections: [{ title, lines }]
+ */
+app.post("/api/internal/ops-ping", async (req, res) => {
+  try {
+    if (!serviceCallAllowed(req)) return res.status(401).json({ error: "Not allowed" });
+    if (!process.env.DISCORD_TOKEN) throw new Error("Missing DISCORD_TOKEN");
+
+    const title = asText(req.body?.title);
+    const sections = Array.isArray(req.body?.sections) ? req.body.sections : [];
+
+    if (!title || !sections.length) return res.status(400).json({ error: "title and sections are required" });
+
+    const text = sections
+      .map((s) => [`**${asText(s.title)}**`, ...(Array.isArray(s.lines) ? s.lines : []).map((l) => `- ${asText(l)}`)].join("\n"))
+      .join("\n\n");
+    const channelId = asText(process.env.CANCEL_ALERT_CHANNEL_ID) || "1506989427183058996";
+
+    const sent = await fetch(`https://discord.com/api/v10/channels/${channelId}/messages`, {
+      method: "POST",
+      headers: { "Authorization": `Bot ${process.env.DISCORD_TOKEN}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        embeds: [{
+          title: title.slice(0, 250),
+          color: 0xf39c12,
+          description: text.length > 4000 ? `${text.slice(0, 3990)}\n...` : text,
+          timestamp: new Date().toISOString()
+        }]
+      })
+    });
+
+    if (!sent.ok) throw new Error(`Discord API error: ${sent.status} ${await sent.text().catch(() => "")}`);
+
+    return res.json({ ok: true });
+  } catch (error) {
+    console.error("ops-ping failed:", error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
 app.use("/api/returns", returnsRouter);
 
 app.listen(PORT, () => {
