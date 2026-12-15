@@ -849,19 +849,60 @@
       </div>`;
     }
 
+    // A pair of a cancelled or returned order: no label, it goes to our stock.
+    function returnRow(r, other) {
+      const key = `ret:${r.return_id}`;
+      const state = requested.get(key);
+      const result = state?.result;
+      const failed = typeof state === "string" && state !== "busy" ? state : "";
+      const action = result
+        ? `<div class="pair-state">✓ ${escHtml(result)}</div>`
+        : state === "busy"
+          ? `<button type="button" disabled>Saving…</button>`
+          : r.receivable
+            ? `<button type="button" class="${other ? "other" : ""}" data-return="${escHtml(r.return_id)}">${failed ? "Try again" : r.partner ? "Received OK" : "Add to stock"}</button>
+               <div class="pair-meta" style="text-align:center"><a href="/returns.html" style="color:inherit">It has a flaw</a></div>`
+            : `<div class="pair-state"><a href="/returns.html" style="color:inherit">Decide on the Returns page</a></div>`;
+      return `<div class="pair-row ${result ? "done" : failed ? "failed" : ""}">
+        ${r.image_url ? `<img class="pair-pic" src="${escHtml(r.image_url)}" alt="" loading="lazy" onerror="this.style.opacity='.15'">` : `<span class="pair-pic" style="opacity:.15"></span>`}
+        <div>
+          <div class="pair-name">${escHtml(r.product_name || r.sku)}</div>
+          <div><span class="pair-size">${escHtml(r.size)}</span> · ${escHtml(r.sku)}</div>
+          <div class="pair-meta">RET-${escHtml(r.return_number)} · ${[r.channel, r.shopify_order_number, r.order_id, r.seller_id].filter(Boolean).map(escHtml).join(" · ")}</div>
+          ${failed ? `<div class="pair-error">${escHtml(failed)}</div>` : ""}
+        </div>
+        <div class="pair-action">${action}</div>
+      </div>`;
+    }
+
+    function returnGroup(title, list, other) {
+      return list.length ? `<div class="pair-group">${title}</div>${list.map((r) => returnRow(r, other)).join("")}` : "";
+    }
+
+    function returnsFailedNote() {
+      return pairState.returns_failed
+        ? `<div class="pair-error">The cancelled and returned orders could not be loaded, so they are missing here. Scan again.</div>` : "";
+    }
+
     function pairListHtml() {
       if (pairState.mode === "all") {
         const words = pairState.search.toLowerCase().split(/\s+/).filter(Boolean);
-        const shown = pairState.pairs.filter((p) => {
-          const hay = [p.sku, p.size, p.product_name, p.channel, p.shopify_order_number, p.order_id, p.seller_id].join(" ").toLowerCase();
+        const fits = (p) => {
+          const hay = [p.return_number ? `ret-${p.return_number}` : "", p.sku, p.size, p.product_name, p.channel, p.shopify_order_number, p.order_id, p.seller_id].join(" ").toLowerCase();
           return words.every((w) => hay.includes(w) || hay.replace(/[^a-z0-9]/g, "").includes(w.replace(/[^a-z0-9]/g, "") || w));
-        });
-        return shown.map((p) => pairRow(p)).join("") || `<div class="sub">Nothing matches.</div>`;
+        };
+        const shown = pairState.pairs.filter(fits);
+        const back = pairState.returns.filter(fits);
+        return returnsFailedNote() + shown.map((p) => pairRow(p)).join("") +
+          returnGroup("Order cancelled or returned - no label needed", back) ||
+          `<div class="sub">Nothing matches.</div>`;
       }
-      return pairState.exact.map((p) => pairRow(p)).join("") +
+      return returnsFailedNote() + pairState.exact.map((p) => pairRow(p)).join("") +
+        returnGroup("Order cancelled or returned - no label needed", pairState.returns) +
         (pairState.same_sku.length
           ? `<div class="pair-group">Same shoe, other size - check the size on the box</div>${pairState.same_sku.map((p) => pairRow(p, true)).join("")}`
-          : "");
+          : "") +
+        returnGroup("Cancelled or returned, other size - check the size on the box", pairState.returns_same_sku, true);
     }
 
     function drawPairs() {
@@ -885,7 +926,7 @@
       const scan = ++pairScanNumber;
       const data = await postJson("/api/expected-pairs");
       if (scan !== pairScanNumber) return;
-      pairState = { mode: "all", title: title || `${data.pairs.length} expected pair(s)`, text: text || "Waiting for a label.", pairs: data.pairs, search: "" };
+      pairState = { mode: "all", title: title || `${data.pairs.length} expected pair(s)`, text: text || "Waiting for a label.", pairs: data.pairs, returns: data.returns, returns_failed: data.returns_failed, search: "" };
       drawPairs();
       document.getElementById("pairSearch").focus();
     }
@@ -900,15 +941,17 @@
         showToast("The barcode lookup did not answer. Scan again.", "error", "Try again");
         return true;
       }
-      const total = data.exact.length + data.same_sku.length;
+      const total = data.exact.length + data.same_sku.length + data.returns.length + data.returns_same_sku.length;
       if (!total && !query.barcode) return false;
       const open = data.exact.filter((p) => p.requestable).length;
       pairState = {
         mode: "scan", exact: data.exact, same_sku: data.same_sku,
+        returns: data.returns, returns_same_sku: data.returns_same_sku, returns_failed: data.returns_failed,
         title: [data.sku, data.size].filter(Boolean).join(" · "),
         text: !total ? "No open order expects this pair."
           : open > 1 ? `${open} orders wait for this pair, the oldest on top.`
           : open === 1 ? "One order waits for this pair."
+          : data.returns.length ? "The order of this pair was cancelled or returned: it goes to stock."
           : data.exact.length ? "This pair needs no label request."
           : query.barcode ? "No order in this size." : ""
       };
@@ -939,6 +982,27 @@
         pairState = null;
         drawPairs();
         scanInput.focus();
+        return;
+      }
+      const returnButton = event.target.closest("[data-return]");
+      if (returnButton) {
+        const key = `ret:${returnButton.dataset.return}`;
+        if (requested.get(key) === "busy") return;
+        requested.set(key, "busy");
+        drawPairList();
+        scanInput.focus();
+        try {
+          // The same as "OK, keep it" on the Returns page.
+          const data = await postJson("/api/returns/receive", { id: returnButton.dataset.return, verdict: "ok", then: "keep" });
+          const done = data.return || {};
+          const todos = (done.todo || []).filter((t) => !t.done);
+          requested.set(key, { result: done.result || "Received" });
+          showToast(`RET-${done.return_number}: ${done.result || "received"}.${todos.length ? ` ${todos.length} to-do(s) on the Returns tab in the admin.` : ""}`, "success", "Received");
+        } catch (error) {
+          requested.set(key, error.message);
+          showToast(error.message, "error", "Not saved");
+        }
+        drawPairList();
         return;
       }
       const button = event.target.closest("[data-pair]");

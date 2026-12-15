@@ -99,3 +99,29 @@ export function matchExpectedPairs(orders, products) {
 export function sortExpectedPairs(orders) {
   return [...orders].sort(byUrgency);
 }
+
+/*
+ * An open return as a row in the same list. `receivable` is one click: the
+ * pair is OK and stays with us. One that still waits for a decision
+ * (to_decide) is settled on the Returns page, with its questions.
+ */
+export function returnPairRow(row) {
+  if (!["expected", "received", "to_decide"].includes(row?.status)) return null;
+
+  return {
+    return_id: row.id,
+    return_number: row.return_number,
+    order_id: text(row.order_id),
+    order_date: text(row.created_at),
+    shopify_order_number: text(row.shopify_order_number),
+    channel: text(row.store_name),
+    product_name: text(row.product_name),
+    sku: text(row.sku),
+    size: text(row.size),
+    image_url: text(row.image_url),
+    seller_id: text(row.seller_id),
+    partner: row.unit_type === "Partner Consignment",
+    receivable: row.status !== "to_decide",
+    requestable: false
+  };
+}

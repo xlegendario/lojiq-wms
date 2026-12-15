@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { isProductBarcode, labelState, matchExpectedPairs, sizeKey, skuKey } from "../src/expectedPairs.js";
+import { isProductBarcode, labelState, matchExpectedPairs, returnPairRow, sizeKey, skuKey } from "../src/expectedPairs.js";
 
 const order = (over) => {
   const base = { order_id: "ORD-1", order_date: "2026-12-01", sku: "DD1391-100", size: "42", status: "Allocated", tracking_number: "", has_label: false, ...over };
@@ -58,4 +58,13 @@ test("a label is never asked for twice", () => {
   assert.equal(labelState({ status: "Allocated", tracking_number: "", has_label: true }).requestable, false);
   assert.equal(labelState({ status: "Requested Label" }).requestable, false);
   assert.equal(labelState({ status: "Label Error" }).requestable, true);
+});
+
+test("a cancelled order's pair is found by its open return", () => {
+  const open = { id: "r1", return_number: 167, status: "expected", order_id: "ORD-035690", sku: "IR2175-400", size: "44", unit_type: "Custom" };
+  const row = returnPairRow(open);
+  assert.equal(row.receivable, true);
+  assert.equal(matchExpectedPairs([row], [{ sku: "IR2175-400", size: "EU 44" }]).exact[0].return_number, 167);
+  assert.equal(returnPairRow({ ...open, status: "to_decide" }).receivable, false);
+  assert.equal(returnPairRow({ ...open, status: "done" }), null);
 });

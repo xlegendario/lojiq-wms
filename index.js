@@ -7,7 +7,7 @@ import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
 import { PDFDocument } from "pdf-lib";
 import returnsRouter from "./src/routes/returns.js";
 import { createInboundBatchLabels, sellerReturnAddress, warehouseReturnAddress } from "./src/inboundBatch.js";
-import { labelState, matchExpectedPairs, sortExpectedPairs } from "./src/expectedPairs.js";
+import { labelState, matchExpectedPairs, returnPairRow, sortExpectedPairs } from "./src/expectedPairs.js";
 
 dotenv.config();
 
@@ -3779,18 +3779,52 @@ async function learnExpectedBarcodes(rows) {
   }
 }
 
+/*
+ * The pairs of cancelled and returned orders, from the Returns tab. A buyer
+ * can cancel while the pair is still on its way to us: no label to ask for
+ * any more, but the pair does arrive, and it has to end up in our stock.
+ * Every seller's, not only the warehouse sellers', as a return is what it is.
+ *
+ * null when the portal does not answer: the orders are still worth showing,
+ * as long as the page says that this half is missing.
+ */
+let expectedReturnsCache = { at: 0, rows: null };
+
+async function loadExpectedReturns() {
+  if (expectedReturnsCache.rows && Date.now() - expectedReturnsCache.at < EXPECTED_PAIRS_TTL_MS) {
+    return expectedReturnsCache.rows;
+  }
+
+  try {
+    const data = await callLojiq("/api/internal/returns/open", {}, { timeoutMs: 20000 });
+    if (!data.ok || !Array.isArray(data.returns)) throw new Error(data.error || "no list in the answer");
+    const rows = data.returns.map(returnPairRow).filter(Boolean);
+    expectedReturnsCache = { at: Date.now(), rows };
+    return rows;
+  } catch (error) {
+    console.error("expected returns failed:", error.message);
+    return null;
+  }
+}
+
 app.post("/api/expected-pairs", async (req, res) => {
   try {
     const barcode = asText(req.body?.barcode).replace(/\s+/g, "");
     const typedSku = asText(req.body?.sku);
 
     if (!barcode && !typedSku) {
-      const rows = await loadExpectedPairs();
-      return res.json({ ok: true, pairs: sortExpectedPairs(rows.filter((row) => row.requestable)) });
+      const [rows, returns] = await Promise.all([loadExpectedPairs(), loadExpectedReturns()]);
+      return res.json({
+        ok: true,
+        pairs: sortExpectedPairs(rows.filter((row) => row.requestable)),
+        returns: sortExpectedPairs(returns || []),
+        returns_failed: !returns
+      });
     }
 
-    const [rows, product] = await Promise.all([
+    const [rows, returns, product] = await Promise.all([
       loadExpectedPairs(),
+      loadExpectedReturns(),
       barcode ? lookupProductByBarcode(barcode) : { found: true, sku: typedSku, size: "" }
     ]);
 
@@ -3798,12 +3832,18 @@ app.post("/api/expected-pairs", async (req, res) => {
       return res.json({ ok: true, found: false, reason: product.reason });
     }
 
+    const products = [product, ...(product.alternatives || [])];
+    const back = matchExpectedPairs(returns || [], products);
+
     return res.json({
       ok: true,
       found: true,
       sku: product.sku,
       size: product.size,
-      ...matchExpectedPairs(rows, [product, ...(product.alternatives || [])])
+      ...matchExpectedPairs(rows, products),
+      returns: back.exact,
+      returns_same_sku: back.same_sku,
+      returns_failed: !returns
     });
   } catch (error) {
     console.error("expected-pairs failed:", error);
@@ -3943,16 +3983,17 @@ app.post("/api/returns/open", (req, res) =>
   returnsCall(res, "/api/internal/returns/open", { q: asText(req.body?.q) })
 );
 
-app.post("/api/returns/receive", (req, res) =>
-  returnsCall(res, "/api/internal/returns/receive", {
+app.post("/api/returns/receive", async (req, res) => {
+  await returnsCall(res, "/api/internal/returns/receive", {
     id: asText(req.body?.id),
     verdict: asText(req.body?.verdict),
     then: asText(req.body?.then),
     note: asText(req.body?.note),
     barcode: asText(req.body?.barcode),
     by: asText(req.body?.by) || "WMS"
-  })
-);
+  });
+  expectedReturnsCache = { at: 0, rows: null };
+});
 
 /*
  * Partners: sellers who keep pairs in our warehouse.
