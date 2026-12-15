@@ -8465,7 +8465,7 @@ app.post("/api/internal/parcel-status", async (req, res) => {
 
 /*
  * Us, with a short list of things to look at. Same channel as cancel-ping.
- * sections: [{ title, lines }]
+ * sections: [{ title, lines }], button: { label, url } when there is a page.
  */
 app.post("/api/internal/ops-ping", async (req, res) => {
   try {
@@ -8474,6 +8474,8 @@ app.post("/api/internal/ops-ping", async (req, res) => {
 
     const title = asText(req.body?.title);
     const sections = Array.isArray(req.body?.sections) ? req.body.sections : [];
+
+    const button = /^https:\/\//.test(asText(req.body?.button?.url)) ? asText(req.body.button.url) : "";
 
     if (!title || !sections.length) return res.status(400).json({ error: "title and sections are required" });
 
@@ -8491,7 +8493,8 @@ app.post("/api/internal/ops-ping", async (req, res) => {
           color: 0xf39c12,
           description: text.length > 4000 ? `${text.slice(0, 3990)}\n...` : text,
           timestamp: new Date().toISOString()
-        }]
+        }],
+        ...(button ? { components: [linkButton(asText(req.body.button.label) || "Open", button)] } : {})
       })
     });
 
