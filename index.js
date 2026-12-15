@@ -463,6 +463,63 @@ async function fulfillShopifyOrderWithTracking({
   return { fulfilled, missing };
 }
 
+/*
+ * A new label on an order Shopify already counts as sent: the shopper's link
+ * has to follow the parcel. Finds the fulfillment by the old number and puts
+ * the new one on it; Shopify mails the shopper the change. Null when no
+ * fulfillment carries the old number, so the caller can create one instead.
+ */
+async function updateShopifyFulfillmentTracking({
+  shopDomain,
+  accessToken,
+  shopifyOrderId,
+  oldTrackingNumber,
+  trackingNumber,
+  trackingUrl,
+  carrier
+}) {
+  const base = `https://${shopDomain}/admin/api/2024-01`;
+  const headers = {
+    "X-Shopify-Access-Token": accessToken,
+    "Content-Type": "application/json"
+  };
+
+  const res = await fetch(`${base}/orders/${shopifyOrderId}/fulfillments.json`, { headers });
+
+  if (!res.ok) {
+    throw new Error(`Shopify fulfillments failed: ${res.status} ${await res.text().catch(() => "")}`);
+  }
+
+  const fulfillment = ((await res.json())?.fulfillments || []).find(
+    (row) =>
+      asText(row.status) !== "cancelled" &&
+      [row.tracking_number, ...(row.tracking_numbers || [])].some((n) => asText(n) === oldTrackingNumber)
+  );
+
+  if (!fulfillment) return null;
+
+  const updated = await fetch(`${base}/fulfillments/${fulfillment.id}/update_tracking.json`, {
+    method: "POST",
+    headers,
+    body: JSON.stringify({
+      fulfillment: {
+        notify_customer: true,
+        tracking_info: {
+          number: trackingNumber,
+          company: carrier,
+          ...(trackingUrl ? { url: trackingUrl } : {})
+        }
+      }
+    })
+  });
+
+  if (!updated.ok) {
+    throw new Error(`Shopify tracking update failed: ${updated.status} ${await updated.text().catch(() => "")}`);
+  }
+
+  return { updated: fulfillment.id };
+}
+
 function extractCustomerAddress(shopifyOrder) {
   const addr = shopifyOrder?.shipping_address;
 
@@ -2395,7 +2452,7 @@ async function createSendcloudLabelAsStore(args, { merchantRecordId, merchantFie
  * pair for UNION sat on Requested Label waiting for a label nobody would
  * send: UNION does not make labels, we do (ORD-034334).
  */
-async function createContractStoreLabel({ orderRecord, merchantFields }) {
+async function createContractStoreLabel({ orderRecord, merchantFields, fromCountry = "NL", replaceTracking = "" }) {
   const orderFields = orderRecord.fields || {};
   const orderId = asText(orderFields["Order ID"]) || orderRecord.id;
 
@@ -2438,10 +2495,14 @@ async function createContractStoreLabel({ orderRecord, merchantFields }) {
 
     FIXED - this read Outbound Shipping Codes, which only has NL, BE and
     DE: a shopper anywhere else got no label.
+
+    `fromCountry` is for the pair that is not on our table after all: a
+    seller who usually sends here holding this one in Spain needs a courier
+    that collects there (ORD-039379 got a DPD label in Madrid).
   */
   const { carrier, method, servicePoint } = await pickStoreShipping({
     orderId,
-    fromCountry: "NL",
+    fromCountry,
     customerAddress,
     weightKg: Number(SENDCLOUD_MARKETPLACE_WEIGHT_KG),
     shopDomain,
@@ -2468,15 +2529,21 @@ async function createContractStoreLabel({ orderRecord, merchantFields }) {
     Authorization: buildBasicAuthHeader(SENDCLOUD_PUBLIC_KEY, SENDCLOUD_SECRET_KEY)
   });
 
-  const r2Key = `shipping-labels/${sanitizeFileName(orderId)}.pdf`;
+  // A replacement gets a file name of its own, so nobody opens the old label
+  // out of a cache.
+  const r2Key = replaceTracking
+    ? `shipping-labels/${sanitizeFileName(orderId)}-${sanitizeFileName(sendcloud.trackingNumber)}.pdf`
+    : `shipping-labels/${sanitizeFileName(orderId)}.pdf`;
   const uploadedPdfUrl = await uploadPdfToR2({
     key: r2Key,
     pdfBuffer: labelPdfBuffer
   });
 
   await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(orderRecord.id, {
-    "Fulfillment Status": "Requested Label",
+    // A replaced label leaves the order where it was.
+    ...(replaceTracking ? {} : { "Fulfillment Status": "Requested Label" }),
     "Tracking Number": sendcloud.trackingNumber,
+    ...(replaceTracking && sendcloud.trackingUrl ? { "Tracking URL": sendcloud.trackingUrl } : {}),
     "Shipping Carrier": carrier,
     "Shipping Label": [
       {
@@ -2492,21 +2559,27 @@ async function createContractStoreLabel({ orderRecord, merchantFields }) {
   let shopifyFulfillment = null;
 
   if ((asText(merchantFields["Shopify Fulfillment Mode"]) || "None") !== "None") {
-    shopifyFulfillment = await fulfillShopifyOrderWithTracking({
+    const tracking = {
       shopDomain,
       accessToken,
       shopifyOrderId,
-      variantIds: [orderFields["Shopify Variant ID"]],
       trackingNumber: sendcloud.trackingNumber,
       trackingUrl: sendcloud.trackingUrl,
       carrier
-    }).catch((error) => {
+    };
+
+    const tellShopify = async () =>
+      (replaceTracking &&
+        (await updateShopifyFulfillmentTracking({ ...tracking, oldTrackingNumber: replaceTracking }))) ||
+      fulfillShopifyOrderWithTracking({ ...tracking, variantIds: [orderFields["Shopify Variant ID"]] });
+
+    shopifyFulfillment = await tellShopify().catch((error) => {
       console.error(`${orderId}: label made, Shopify not told:`, error.message);
       return { error: error.message };
     });
   }
 
-  return { carrier, shopifyFulfillment };
+  return { carrier, shopifyFulfillment, trackingNumber: sendcloud.trackingNumber, labelUrl: uploadedPdfUrl };
 }
 
 async function sendLabelRequestForUnfulfilledOrder(orderRecord) {
@@ -6702,6 +6775,88 @@ app.post("/api/contract-store-label", async (req, res) => {
     console.error(`contract-store-label ${recordId} failed:`, error.message);
     await markUnfulfilledOrderLabelError(recordId, error.message).catch(() => {});
     return res.status(500).json({ error: error.message });
+  }
+});
+
+/*
+ * A contract label that has to be made again from another country.
+ *
+ * The normal route makes it as if the pair leaves Huizen. When it turns out
+ * to lie with the seller abroad, this draws a new one for the courier that
+ * collects there, moves the order and the store's Shopify to the new number,
+ * and cancels the old label - in that order, so the order is never without a
+ * label. Not once the parcel moves, and not for a label that carries more
+ * than this order. Posting it to the seller stays with /send-label-to-channel.
+ */
+const replacingLabels = new Set();
+
+app.post("/api/internal/contract-label/replace", async (req, res) => {
+  if (!serviceCallAllowed(req)) return res.status(401).json({ error: "Not allowed" });
+  if (req.body?.probe === true) return res.json({ ok: true });
+
+  const recordId = asText(req.body?.record_id);
+  const expected = asText(req.body?.tracking_number);
+  const fromCountry = asText(req.body?.from_country).toUpperCase();
+
+  if (!/^rec[A-Za-z0-9]{14}$/.test(recordId)) return res.status(400).json({ error: "Missing or invalid record_id" });
+  if (!expected) return res.status(400).json({ error: "Missing tracking_number of the label to replace" });
+  if (!/^[A-Z]{2}$/.test(fromCountry)) return res.status(400).json({ error: "Missing or invalid from_country" });
+  if (replacingLabels.has(recordId)) return res.status(409).json({ error: "Already being replaced" });
+
+  replacingLabels.add(recordId);
+
+  try {
+    const orderRecord = await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).find(recordId);
+    const fields = orderRecord.fields || {};
+    const orderId = asText(fields["Order ID"]) || recordId;
+    const current = asText(fields["Tracking Number"]);
+
+    // The caller names the label it means, so a second call replaces nothing.
+    if (current !== expected) {
+      return res.status(409).json({ error: `${orderId} has tracking ${current || "none"}, not ${expected}` });
+    }
+
+    if (!["", "Pending"].includes(asText(fields["Shipping Status"]))) {
+      return res.status(409).json({ error: `${orderId} is already ${asText(fields["Shipping Status"])}` });
+    }
+
+    const sharing = await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE)
+      .select({
+        fields: ["Order ID"],
+        filterByFormula: `TRIM({Tracking Number} & '') = '${escapeFormulaValue(current)}'`,
+        maxRecords: 2
+      })
+      .all();
+
+    if (sharing.length > 1) return res.status(409).json({ error: "This label carries more than one order" });
+
+    const clientId = first(fields["Client"]);
+    const merchantFields = clientId ? (await airtable(AIRTABLE_MERCHANTS_TABLE).find(clientId)).fields || {} : {};
+
+    if (!merchantFields["Labels On Contract?"]) {
+      return res.status(400).json({ error: `${orderId}: store is not on Labels On Contract` });
+    }
+
+    const label = await createContractStoreLabel({ orderRecord, merchantFields, fromCountry, replaceTracking: current });
+
+    const cancelled = await cancelSendcloudLabel(current).catch((error) => ({ cancelled: false, error: error.message }));
+
+    console.log(`${orderId}: label ${current} replaced by ${label.carrier} ${label.trackingNumber}`, JSON.stringify(cancelled));
+
+    return res.json({
+      ok: true,
+      order_id: orderId,
+      carrier: label.carrier,
+      tracking_number: label.trackingNumber,
+      label_url: label.labelUrl,
+      shopify: label.shopifyFulfillment,
+      old_label: cancelled
+    });
+  } catch (error) {
+    console.error(`contract-label replace ${recordId} failed:`, error.message);
+    return res.status(500).json({ error: error.message });
+  } finally {
+    replacingLabels.delete(recordId);
   }
 });
 
