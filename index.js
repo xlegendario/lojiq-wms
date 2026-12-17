@@ -2173,8 +2173,9 @@ function carrierFromTracking(trackingNumber) {
  * The portal decides who needs it (shippingRules.js there); everyone else
  * gets the label exactly as it came.
  *
- * `failed` means he needs it and it did not work: the label stays as it was
- * and he must not get it. Labels that go out through labelDestination are
+ * When it did not work, a seller UPS does not stop gets the label as it came,
+ * as before. `failed` means he needs it: the label stays as it was and he
+ * must not get it. Labels that go out through labelDestination are
  * held there, because the field is empty; a route that posts the label
  * itself calls holdLabelForWarehouse.
  */
@@ -2183,10 +2184,15 @@ async function withConsignorSender({ recordId, orderId, trackingNumber, pdfBuffe
 
   if (carrierFromTracking(trackingNumber) !== "UPS") return asItCame;
 
+  // Until the portal says otherwise: no answer is no reason to send it out.
+  let required = true;
+
   try {
     const answer = await callPortal("/api/internal/label-sender", { order_record_id: recordId }, { timeoutMs: 15000 });
 
     if (!answer?.edit) return asItCame;
+
+    required = answer.required !== false;
 
     const sender = senderLines(answer.sender);
     if (!sender) throw new Error(`the address of ${answer.seller_id} is not complete in Sellers Database`);
@@ -2202,7 +2208,9 @@ async function withConsignorSender({ recordId, orderId, trackingNumber, pdfBuffe
 
     return { pdfBuffer: edited, fields: { "Label Sender Edited For": answer.seller_id }, failed: "" };
   } catch (error) {
-    console.error(`${orderId}: sender on the UPS label not changed:`, error.message);
+    console.error(`${orderId}: sender on the UPS label not changed (${required ? "held" : "sent as it came"}):`, error.message);
+
+    if (!required) return asItCame;
 
     return { ...asItCame, failed: error.message };
   }

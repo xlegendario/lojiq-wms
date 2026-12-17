@@ -7,7 +7,8 @@ import { PDFDocument, StandardFonts, rgb } from "pdf-lib";
  * UPS stops parcels from Romania, Hungary and the Czech Republic in Vecses
  * when the label names a sender in another country. A label on which only the
  * printed sender address was changed came through (ORD-039560 and ORD-038577,
- * 16-12-2026), so this does that for every label such a consignor gets.
+ * 16-12-2026), so this does that for those consignors, and for every other
+ * country as well before UPS starts the same there.
  *
  * Every UPS label is the same drawing, whoever made it: a frame, the sender
  * in the top left corner, SHIP TO under it, then a rule across. Shops scale
@@ -32,7 +33,8 @@ const BLOCK = { left: 8, right: 430, bottom: 136.5 };
 const COUNTRY_NAMES = {
   RO: "ROMANIA", HU: "HUNGARY", CZ: "CZECH REPUBLIC", SK: "SLOVAKIA", BG: "BULGARIA",
   PL: "POLAND", SI: "SLOVENIA", HR: "CROATIA", AT: "AUSTRIA", DE: "GERMANY", NL: "NETHERLANDS",
-  BE: "BELGIUM", FR: "FRANCE", IT: "ITALY", ES: "SPAIN", PT: "PORTUGAL", GR: "GREECE"
+  BE: "BELGIUM", FR: "FRANCE", IT: "ITALY", ES: "SPAIN", PT: "PORTUGAL", GR: "GREECE", LV: "LATVIA", LT: "LITHUANIA",
+  EE: "ESTONIA", DK: "DENMARK", SE: "SWEDEN", FI: "FINLAND", IE: "IRELAND", LU: "LUXEMBOURG"
 };
 
 const SPECIAL = { ß: "ss", ł: "l", Ł: "L", ø: "o", Ø: "O", đ: "d", Đ: "D", æ: "ae", Æ: "AE", ı: "i" };
