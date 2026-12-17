@@ -2216,6 +2216,48 @@ async function withConsignorSender({ recordId, orderId, trackingNumber, pdfBuffe
   }
 }
 
+/*
+ * NEW - a pair that goes to his inbound batch, told in Discord.
+ *
+ * Someone who only uses Discord asked for a label and heard nothing more:
+ * the batch is on the dashboard. Goes wherever his label would have gone,
+ * and is never worth failing the request over.
+ */
+async function tellSellerToUseBatch(recordId) {
+  try {
+    const record = await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).find(recordId);
+    const destination = await labelDestination(record, { forNotice: true });
+
+    if (destination.skipped) return;
+
+    const fields = record.fields || {};
+    const orderId = asText(fields["Order ID"]) || recordId;
+
+    await postToLabelDestination(
+      destination,
+      {
+        embed: {
+          title: "📦 Added To Your Inbound Batch",
+          description:
+            `**${orderId}**\n${asText(fields["Product Name"]) || "—"}\n` +
+            `${asText(fields["SKU"]) || "—"} · ${asText(fields["Size"]) || "—"}\n\n` +
+            "This pair ships to our warehouse first, so you will not get a separate label for it.\n\n" +
+            "**What to do:** open your dashboard, Inbound batch, and make one label there for all the pairs " +
+            "you put in the box.",
+          color: 0xf39c12
+        },
+        components:
+          destination.storeSeller || !KICKZ_PORTAL_BASE_URL
+            ? []
+            : [linkButton("Open Dashboard", `${KICKZ_PORTAL_BASE_URL.replace(/\/$/, "")}/dashboard`)]
+      },
+      orderId
+    );
+  } catch (error) {
+    console.error(`${recordId}: could not tell the seller about his inbound batch:`, error.message);
+  }
+}
+
 async function holdLabelForWarehouse(recordIds, orderId, reason) {
   for (const id of recordIds) {
     await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(id, {
@@ -2225,6 +2267,7 @@ async function holdLabelForWarehouse(recordIds, orderId, reason) {
         `UPS label held: the consignor's address could not be put on it (${reason}). ` +
         `The pair comes to Huizen in his inbound batch; ship it from here on this label.`
     });
+    await tellSellerToUseBatch(id);
   }
 
   console.warn(`${orderId}: UPS label held for Huizen, pair joins the inbound batch.`);
@@ -7645,6 +7688,8 @@ app.post("/api/request-label", async (req, res) => {
       const shippingRoute = await shippingRouteForOrder(orderRecord.id);
 
       if (shippingRoute?.route === "via_warehouse") {
+        await tellSellerToUseBatch(orderRecord.id);
+
         return res.status(200).json({
           ok: true,
           batched: true,
@@ -7969,7 +8014,7 @@ async function labelDestination(record, { skipOrderChannel = false, forNotice = 
         })
         .catch(() => {});
 
-      return { skipped: `${labelCarrier} label held for the warehouse (consignor cannot post it)` };
+      return { skipped: `${labelCarrier} label held for the warehouse (consignor cannot post it)`, held: true };
     }
   }
 
@@ -8122,6 +8167,8 @@ app.post("/send-label-to-channel", async (req, res) => {
       await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(recordId, {
         "Label Sent To Discord?": true
       });
+
+      if (destination.held) await tellSellerToUseBatch(recordId);
 
       return res.json({ ok: true, skipped: destination.skipped });
     }
