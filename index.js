@@ -6717,15 +6717,22 @@ async function createMarketplaceLabel({
     Authorization: buildBasicAuthHeader(SENDCLOUD_PUBLIC_KEY, SENDCLOUD_SECRET_KEY)
   });
 
-  // The inbound leg is ours to ours; only a label to a buyer gets his address.
-  const label = toWarehouse
-    ? { pdfBuffer: labelPdfBuffer, fields: {}, failed: "" }
-    : await withConsignorSender({
-        recordId: orderRecord.id,
-        orderId,
-        trackingNumber: sendcloud.trackingNumber,
-        pdfBuffer: labelPdfBuffer
-      });
+  /*
+   * CHANGED - the inbound leg gets his address too.
+   *
+   * It was left alone as "ours to ours", but the parcel leaves from him:
+   * a Czech consignor posting a UPS label that names Huizen as the sender
+   * is exactly what UPS holds in Vecses (ORD-037113, ORD-040081). A label
+   * that cannot be edited still goes out - holding it would only send the
+   * pair to the inbound batch it is already on its way to.
+   */
+  const edit = await withConsignorSender({
+    recordId: orderRecord.id,
+    orderId,
+    trackingNumber: sendcloud.trackingNumber,
+    pdfBuffer: labelPdfBuffer
+  });
+  const label = toWarehouse ? { ...edit, failed: "" } : edit;
 
   // A taken-in pair keeps its old label's file apart: a link already in
   // Discord must not quietly turn into the new label.
@@ -6760,7 +6767,8 @@ async function createMarketplaceLabel({
         "Inbound Status": "Awaiting Shipment",
         "Inbound Tracking Number": sendcloud.trackingNumber,
         "Inbound Label URL": uploadedPdfUrl,
-        "Label Error Message": null
+        "Label Error Message": null,
+        ...label.fields
       }
       : {
         "Fulfillment Status": "Requested Label",
