@@ -6,6 +6,7 @@ import Airtable from "airtable";
 import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
 import { PDFDocument } from "pdf-lib";
 import returnsRouter from "./src/routes/returns.js";
+import { putSenderOnUpsLabel, senderLines } from "./src/labelSender.js";
 import { createInboundBatchLabels, sellerReturnAddress, warehouseReturnAddress } from "./src/inboundBatch.js";
 import { labelState, matchExpectedPairs, returnPairRow, sortExpectedPairs } from "./src/expectedPairs.js";
 
@@ -2152,11 +2153,73 @@ function courierFromRoute(route, fallback) {
 }
 
 /*
- * The carrier a tracking number belongs to: UPS numbers start with 1Z.
- * Anything else is not guessed.
+ * The carrier a tracking number belongs to: UPS numbers start with 1Z, DPD
+ * has 14 digits, and its French side Chronopost two letters, nine digits
+ * and two letters (Nordic's BTB orders). Anything else is not guessed.
  */
 function carrierFromTracking(trackingNumber) {
-  return /^1Z[0-9A-Z]{16}$/i.test(asText(trackingNumber).replace(/\s+/g, "")) ? "UPS" : "";
+  const number = asText(trackingNumber).replace(/\s+/g, "").toUpperCase();
+
+  if (/^1Z[0-9A-Z]{16}$/.test(number)) return "UPS";
+  if (/^\d{14}$/.test(number) || /^[A-Z]{2}\d{9}[A-Z]{2}$/.test(number)) return "DPD";
+
+  return "";
+}
+
+/*
+ * NEW - the consignor's own address as the sender, before a label is stored.
+ *
+ * Returns the PDF to store and the field that says whose address is on it.
+ * The portal decides who needs it (shippingRules.js there); everyone else
+ * gets the label exactly as it came.
+ *
+ * `failed` means he needs it and it did not work: the label stays as it was
+ * and he must not get it. Labels that go out through labelDestination are
+ * held there, because the field is empty; a route that posts the label
+ * itself calls holdLabelForWarehouse.
+ */
+async function withConsignorSender({ recordId, orderId, trackingNumber, pdfBuffer }) {
+  const asItCame = { pdfBuffer, fields: { "Label Sender Edited For": null }, failed: "" };
+
+  if (carrierFromTracking(trackingNumber) !== "UPS") return asItCame;
+
+  try {
+    const answer = await callPortal("/api/internal/label-sender", { order_record_id: recordId }, { timeoutMs: 15000 });
+
+    if (!answer?.edit) return asItCame;
+
+    const sender = senderLines(answer.sender);
+    if (!sender) throw new Error(`the address of ${answer.seller_id} is not complete in Sellers Database`);
+
+    const edited = await putSenderOnUpsLabel(pdfBuffer, sender);
+
+    await uploadPdfToR2({
+      key: `shipping-labels/original-${sanitizeFileName(orderId)}-${sanitizeFileName(trackingNumber)}.pdf`,
+      pdfBuffer
+    }).catch((error) => console.error(`${orderId}: the label as it came was not kept:`, error.message));
+
+    console.log(`${orderId}: UPS label now names ${answer.seller_id} as the sender.`);
+
+    return { pdfBuffer: edited, fields: { "Label Sender Edited For": answer.seller_id }, failed: "" };
+  } catch (error) {
+    console.error(`${orderId}: sender on the UPS label not changed:`, error.message);
+
+    return { ...asItCame, failed: error.message };
+  }
+}
+
+async function holdLabelForWarehouse(recordIds, orderId, reason) {
+  for (const id of recordIds) {
+    await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(id, {
+      "Inbound Status": "In Batch",
+      "Label Sent To Discord?": true,
+      "Label Error Message":
+        `UPS label held: the consignor's address could not be put on it (${reason}). ` +
+        `The pair comes to Huizen in his inbound batch; ship it from here on this label.`
+    });
+  }
+
+  console.warn(`${orderId}: UPS label held for Huizen, pair joins the inbound batch.`);
 }
 
 async function getSellerCountryCodeFromOrderFields(orderFields) {
@@ -2536,9 +2599,15 @@ async function createContractStoreLabel({ orderRecord, merchantFields, fromCount
   const r2Key = replaceTracking
     ? `shipping-labels/${sanitizeFileName(orderId)}-${sanitizeFileName(sendcloud.trackingNumber)}.pdf`
     : `shipping-labels/${sanitizeFileName(orderId)}.pdf`;
+  const label = await withConsignorSender({
+    recordId: orderRecord.id,
+    orderId,
+    trackingNumber: sendcloud.trackingNumber,
+    pdfBuffer: labelPdfBuffer
+  });
   const uploadedPdfUrl = await uploadPdfToR2({
     key: r2Key,
-    pdfBuffer: labelPdfBuffer
+    pdfBuffer: label.pdfBuffer
   });
 
   await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(orderRecord.id, {
@@ -2554,7 +2623,8 @@ async function createContractStoreLabel({ orderRecord, merchantFields, fromCount
       }
     ],
     "Shipping Label URL (Permanent)": uploadedPdfUrl,
-    "Label Error Message": null
+    "Label Error Message": null,
+    ...label.fields
   });
 
   // Told after the record says Requested Label - see /api/request-label.
@@ -3206,10 +3276,11 @@ async function updateUnfulfilledOrderManualLabel({
   const safeOrderId = sanitizeFileName(orderId || recordId || "label");
   const safeFileName = sanitizeFileName(originalFileName || `${safeOrderId}.pdf`);
   const r2Key = `shipping-labels/manual-${safeOrderId}-${Date.now()}-${safeFileName}`;
+  const label = await withConsignorSender({ recordId, orderId: safeOrderId, trackingNumber, pdfBuffer });
 
   const uploadedPdfUrl = await uploadPdfToR2({
     key: r2Key,
-    pdfBuffer
+    pdfBuffer: label.pdfBuffer
   });
 
   await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(recordId, {
@@ -3222,7 +3293,8 @@ async function updateUnfulfilledOrderManualLabel({
     ],
     "Shipping Label URL (Permanent)": uploadedPdfUrl,
     "Fulfillment Status": "Ready to Ship",
-    "Label Error Message": null
+    "Label Error Message": null,
+    ...label.fields
   });
   return uploadedPdfUrl;
 }
@@ -6579,11 +6651,21 @@ async function createMarketplaceLabel({
     Authorization: buildBasicAuthHeader(SENDCLOUD_PUBLIC_KEY, SENDCLOUD_SECRET_KEY)
   });
 
+  // The inbound leg is ours to ours; only a label to a buyer gets his address.
+  const label = toWarehouse
+    ? { pdfBuffer: labelPdfBuffer, fields: {}, failed: "" }
+    : await withConsignorSender({
+        recordId: orderRecord.id,
+        orderId,
+        trackingNumber: sendcloud.trackingNumber,
+        pdfBuffer: labelPdfBuffer
+      });
+
   // A taken-in pair keeps its old label's file apart: a link already in
   // Discord must not quietly turn into the new label.
   const uploadedPdfUrl = await uploadPdfToR2({
     key: `shipping-labels/${sanitizeFileName(orderId)}${takeIn ? "-inbound" : ""}.pdf`,
-    pdfBuffer: labelPdfBuffer
+    pdfBuffer: label.pdfBuffer
   });
 
   /*
@@ -6645,9 +6727,22 @@ async function createMarketplaceLabel({
           anything written later is a race it can win.
         */
         "Label Sent To Discord?": true,
-        "Label Error Message": null
+        "Label Error Message": null,
+        ...label.fields
       }
     );
+  }
+
+  if (label.failed) {
+    await holdLabelForWarehouse(parcel.map((row) => row.recordId), orderId, label.failed);
+
+    return {
+      ok: true,
+      held: true,
+      message: `${orderId} goes to our warehouse first: it was added to your Inbound batch on the dashboard.`,
+      carrier,
+      tracking_number: sendcloud.trackingNumber
+    };
   }
 
   /*
@@ -7685,9 +7780,15 @@ app.post("/api/request-label", async (req, res) => {
     });
 
     const r2Key = `shipping-labels/${sanitizeFileName(orderId)}.pdf`;
+    const label = await withConsignorSender({
+      recordId: orderRecord.id,
+      orderId,
+      trackingNumber: sendcloud.trackingNumber,
+      pdfBuffer: labelPdfBuffer
+    });
     const uploadedPdfUrl = await uploadPdfToR2({
       key: r2Key,
-      pdfBuffer: labelPdfBuffer
+      pdfBuffer: label.pdfBuffer
     });
 
     for (const row of storeParcel) {
@@ -7709,18 +7810,23 @@ app.post("/api/request-label", async (req, res) => {
           would post one more for each of them, and a second embed with the
           same tracking number on it reads as a second parcel.
         */
-        ...(isTheOneAsked ? {} : { "Label Sent To Discord?": true }),
-        "Label Error Message": null
+        ...(isTheOneAsked && !label.failed ? {} : { "Label Sent To Discord?": true }),
+        "Label Error Message": null,
+        ...label.fields
       });
     }
 
-    await sendFinalLabelToDiscordChannel({
-      channelId: dealChannelId,
-      orderId,
-      trackingNumber: sendcloud.trackingNumber,
-      labelUrl: uploadedPdfUrl,
-      items: storeParcelItems
-    });
+    if (label.failed) {
+      await holdLabelForWarehouse(storeParcel.map((row) => row.recordId), orderId, label.failed);
+    } else {
+      await sendFinalLabelToDiscordChannel({
+        channelId: dealChannelId,
+        orderId,
+        trackingNumber: sendcloud.trackingNumber,
+        labelUrl: uploadedPdfUrl,
+        items: storeParcelItems
+      });
+    }
 
     /*
       After the records say Requested Label, never before: the store
