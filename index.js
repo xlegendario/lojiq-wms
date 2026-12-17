@@ -6,7 +6,7 @@ import Airtable from "airtable";
 import { S3Client, PutObjectCommand } from "@aws-sdk/client-s3";
 import { PDFDocument } from "pdf-lib";
 import returnsRouter from "./src/routes/returns.js";
-import { putSenderOnUpsLabel, senderLines } from "./src/labelSender.js";
+import { putSenderOnUpsLabel, renderPages, senderLines } from "./src/labelSender.js";
 import { createInboundBatchLabels, sellerReturnAddress, warehouseReturnAddress } from "./src/inboundBatch.js";
 import { labelState, matchExpectedPairs, returnPairRow, sortExpectedPairs } from "./src/expectedPairs.js";
 
@@ -5074,6 +5074,21 @@ app.get("/api/label-request-order/:recordId", async (req, res) => {
       error: "Failed to load label request order",
       details: error.message
     });
+  }
+});
+
+// Whether this server can read and edit a label at all. Carries no data.
+app.get("/api/label-sender/status", async (req, res) => {
+  try {
+    const pdf = await PDFDocument.create();
+    pdf.addPage([288, 432]);
+    let pages = 0;
+    await renderPages(Buffer.from(await pdf.save()), () => { pages += 1; });
+
+    return res.json({ ok: pages === 1 });
+  } catch (error) {
+    console.error("label-sender status failed:", error);
+    return res.status(500).json({ ok: false, error: error.message });
   }
 });
 
