@@ -5093,7 +5093,7 @@ app.get("/api/label-sender/status", async (req, res) => {
     let pages = 0;
     await renderPages(Buffer.from(await pdf.save()), () => { pages += 1; });
 
-    return res.json({ ok: pages === 1 });
+    return res.json({ ok: pages === 1, commit: (process.env.RENDER_GIT_COMMIT || "").slice(0, 7) });
   } catch (error) {
     console.error("label-sender status failed:", error);
     return res.status(500).json({ ok: false, error: error.message });
