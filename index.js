@@ -3322,7 +3322,8 @@ async function updateUnfulfilledOrderManualLabel({
   orderId,
   trackingNumber,
   pdfBuffer,
-  originalFileName
+  originalFileName,
+  siblingIds = []
 }) {
   const safeOrderId = sanitizeFileName(orderId || recordId || "label");
   const safeFileName = sanitizeFileName(originalFileName || `${safeOrderId}.pdf`);
@@ -3334,7 +3335,7 @@ async function updateUnfulfilledOrderManualLabel({
     pdfBuffer: label.pdfBuffer
   });
 
-  await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(recordId, {
+  const labelFields = {
     "Tracking Number": trackingNumber,
     "Shipping Label": [
       {
@@ -3346,7 +3347,24 @@ async function updateUnfulfilledOrderManualLabel({
     "Fulfillment Status": "Ready to Ship",
     "Label Error Message": null,
     ...label.fields
-  });
+  };
+
+  await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(recordId, labelFields);
+
+  /*
+    The other pairs in the same box get the same label.
+
+    Marked as told already: the row this label came in on is the one the
+    automation posts, and that one embed names every pair on the tracking
+    number (send-label-to-channel). One per row would read as two labels.
+  */
+  for (const siblingId of siblingIds) {
+    await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(siblingId, {
+      ...labelFields,
+      "Label Sent To Discord?": true
+    });
+  }
+
   return uploadedPdfUrl;
 }
 
@@ -5218,17 +5236,31 @@ app.post("/api/label-request-submit", async (req, res) => {
 
     const pdfBuffer = pdfBufferFromDataUrl(fileDataUrl);
 
+    /*
+      A marketplace that makes its own label makes one per order, for every
+      pair in it. Shade #9613 was a hoodie and a pair of pants from Mikail:
+      the label landed on the pants alone, and the hoodie sat on Allocated
+      with no label and no word that it belonged in the same box. Same
+      grouping as a label we buy ourselves (parcelSiblingOrders).
+    */
+    const siblings = isMarketplaceLabel
+      ? await parcelSiblingOrders({ orderRecord: record, orderFields: fields })
+      : [];
+
     await updateUnfulfilledOrderManualLabel({
       recordId,
       orderId,
       trackingNumber,
       pdfBuffer,
-      originalFileName: fileName
+      originalFileName: fileName,
+      siblingIds: siblings.map((row) => row.id)
     });
 
     return res.status(200).json({
       ok: true,
-      message: `Label saved for ${orderId}`
+      message: siblings.length
+        ? `Label saved for ${orderId} and ${siblings.map((row) => asText(row.fields?.["Order ID"]) || row.id).join(", ")}`
+        : `Label saved for ${orderId}`
     });
   } catch (error) {
     console.error("label-request-submit failed:", error);
@@ -8203,6 +8235,22 @@ app.post("/send-label-to-channel", async (req, res) => {
       throw new Error("No label URL found");
     }
 
+    /*
+      Every pair this label covers, so the one embed says they go in one box.
+
+      Only when there is more than this one: a single pair keeps the message
+      it always had.
+    */
+    const parcelRows = [record, ...(await ordersOnTracking(trackingNumber, record.id))];
+    const items = parcelRows.length > 1
+      ? parcelRows.map((row) => ({
+          orderId: asText(row.fields?.["Order ID"]) || row.id,
+          productName: asText(row.fields?.["Product Name"]),
+          sku: asText(row.fields?.["SKU (Soft)"]) || asText(row.fields?.["SKU"]),
+          size: asText(row.fields?.["Size"])
+        }))
+      : [];
+
     // 👇 gebruik je bestaande functie
     if (storeSeller) {
       await sendLabelToLojiqStoreChannel({
@@ -8212,7 +8260,8 @@ app.post("/send-label-to-channel", async (req, res) => {
         labelUrl,
         productName: asText(fields["Product Name"]),
         sku: asText(fields["SKU"]),
-        size: asText(fields["Size"])
+        size: asText(fields["Size"]),
+        items
       });
     } else if (targetChannelId) {
       await sendFinalLabelToDiscordChannel({
@@ -8223,7 +8272,8 @@ app.post("/send-label-to-channel", async (req, res) => {
         productName: asText(fields["Product Name"]),
         sku: asText(fields["SKU"]),
         size: asText(fields["Size"]),
-        markLabelOk
+        markLabelOk,
+        items
       });
     } else {
       await sendFinalLabelToDiscordDM({
@@ -8233,7 +8283,8 @@ app.post("/send-label-to-channel", async (req, res) => {
         labelUrl,
         productName: asText(fields["Product Name"]),
         sku: asText(fields["SKU"]),
-        size: asText(fields["Size"])
+        size: asText(fields["Size"]),
+        items
       });
     }
 
