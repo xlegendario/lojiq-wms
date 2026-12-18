@@ -6898,11 +6898,32 @@ async function createMarketplaceLabel({
 
   const claimedChannelId = asText(orderFields["Claimed Channel ID"]);
 
+  /*
+    Our own pair: the label is ours, the same rule labelDestination keeps.
+
+    The Seller ID on such a unit is where we once got the pair from, not
+    somebody who still has to post it. ORD-039894 (17-12-2026): a held
+    return with Own Stock? ticked still carried SE-00309, who has no labels
+    channel and no Discord ID. The label was made and stored, then the DM
+    fallback threw, the portal said "Failed to request label", and the next
+    click would have made a second label for the same box. It goes to our
+    own labels channel instead, and with none it simply waits in Pack & Ship.
+  */
+  const linkedUnitId = first(orderFields["Linked Inventory Unit"]);
+  const linkedUnit = !claimedChannelId && linkedUnitId
+    ? await airtable(AIRTABLE_INVENTORY_UNITS_TABLE).find(linkedUnitId).catch(() => null)
+    : null;
+  const ownStock = isOwnStockUnit(linkedUnit);
+
   const sellerRecord = claimedChannelId
     ? null
-    : await getSellerRecordFromLinkedSellerValue(
-        first(orderFields["Linked Seller ID"])
-      ).catch(() => null);
+    : ownStock
+      ? await sellerRecordIdForCode((process.env.KC_OWN_SELLER_ID || "SE-00001").trim().toUpperCase())
+          .then((id) => (id ? airtable(AIRTABLE_SELLERS_TABLE).find(id) : null))
+          .catch(() => null)
+      : await getSellerRecordFromLinkedSellerValue(
+          first(orderFields["Linked Seller ID"])
+        ).catch(() => null);
 
   const channelId =
     claimedChannelId || asText(sellerRecord?.fields?.["Labels Channel ID"]);
@@ -6928,6 +6949,8 @@ async function createMarketplaceLabel({
     await sendLabelToLojiqStoreChannel({ channelId, ...delivery });
   } else if (channelId) {
     await sendFinalLabelToDiscordChannel({ channelId, ...delivery });
+  } else if (ownStock && !asText(sellerRecord?.fields?.["Discord ID"])) {
+    console.log(`📦 ${orderId}: own stock, label waits in Pack & Ship.`);
   } else {
     await sendFinalLabelToDiscordDM({
       discordUserId: asText(sellerRecord?.fields?.["Discord ID"]),
