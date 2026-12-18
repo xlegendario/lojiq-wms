@@ -2568,7 +2568,7 @@ async function createSendcloudLabelAsStore(args, { merchantRecordId, merchantFie
  * pair for UNION sat on Requested Label waiting for a label nobody would
  * send: UNION does not make labels, we do (ORD-034334).
  */
-async function createContractStoreLabel({ orderRecord, merchantFields, fromCountry = "NL", replaceTracking = "" }) {
+async function createContractStoreLabel({ orderRecord, merchantFields, fromCountry = "NL", replaceTracking = "", bundle = false }) {
   const orderFields = orderRecord.fields || {};
   const orderId = asText(orderFields["Order ID"]) || orderRecord.id;
 
@@ -2606,6 +2606,20 @@ async function createContractStoreLabel({ orderRecord, merchantFields, fromCount
   }
 
   /*
+    The consignor's other pairs in this order, when he ships them himself.
+
+    Only then: a pair on our table is packed here, and his other pairs may
+    still be at his place. UNION #1070 was a hoodie and pants from Mikail;
+    the label went on the hoodie alone (ORD-038845, 18-12-2026).
+  */
+  const siblings = bundle && !replaceTracking ? await parcelSiblingOrders({ orderRecord, orderFields }) : [];
+  const parcelWeightKg = (Number(SENDCLOUD_MARKETPLACE_WEIGHT_KG) * (1 + siblings.length)).toFixed(2);
+
+  if (siblings.length) {
+    console.log(`${orderId}: one contract parcel with ${siblings.map((row) => asText(row.fields?.["Order ID"]) || row.id).join(", ")}`);
+  }
+
+  /*
     The pair is on our table, so it leaves from here. Same choice as a
     Request Label, with the warehouse as the consignor.
 
@@ -2620,7 +2634,7 @@ async function createContractStoreLabel({ orderRecord, merchantFields, fromCount
     orderId,
     fromCountry,
     customerAddress,
-    weightKg: Number(SENDCLOUD_MARKETPLACE_WEIGHT_KG),
+    weightKg: Number(parcelWeightKg),
     shopDomain,
     accessToken,
     shopifyOrder
@@ -2632,7 +2646,7 @@ async function createContractStoreLabel({ orderRecord, merchantFields, fromCount
     orderId,
     storeName,
     shopifyOrderNumber,
-    weightKg: SENDCLOUD_MARKETPLACE_WEIGHT_KG,
+    weightKg: parcelWeightKg,
     // Sendcloud refuses a service-point parcel without a telephone, and a
     // shopper who leaves none on the order is not rare: ORD-033976 for
     // UNION came back "Telephone is required for servicepoint shipment".
@@ -2678,6 +2692,20 @@ async function createContractStoreLabel({ orderRecord, merchantFields, fromCount
     ...label.fields
   });
 
+  // The same label on the rest of the box; the one embed names them all.
+  for (const row of siblings) {
+    await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(row.id, {
+      "Fulfillment Status": "Requested Label",
+      "Tracking Number": sendcloud.trackingNumber,
+      "Shipping Carrier": carrier,
+      "Shipping Label": [{ url: uploadedPdfUrl, filename: `${sanitizeFileName(orderId)}.pdf` }],
+      "Shipping Label URL (Permanent)": uploadedPdfUrl,
+      "Label Error Message": null,
+      "Label Sent To Discord?": true,
+      ...label.fields
+    });
+  }
+
   // Told after the record says Requested Label - see /api/request-label.
   let shopifyFulfillment = null;
 
@@ -2694,7 +2722,10 @@ async function createContractStoreLabel({ orderRecord, merchantFields, fromCount
     const tellShopify = async () =>
       (replaceTracking &&
         (await updateShopifyFulfillmentTracking({ ...tracking, oldTrackingNumber: replaceTracking }))) ||
-      fulfillShopifyOrderWithTracking({ ...tracking, variantIds: [orderFields["Shopify Variant ID"]] });
+      fulfillShopifyOrderWithTracking({
+        ...tracking,
+        variantIds: [orderFields, ...siblings.map((row) => row.fields || {})].map((f) => f["Shopify Variant ID"])
+      });
 
     shopifyFulfillment = await tellShopify().catch((error) => {
       console.error(`${orderId}: label made, Shopify not told:`, error.message);
@@ -7248,20 +7279,62 @@ app.post("/api/contract-store-label", async (req, res) => {
      * pair still leaving from his own address is answered "not here", and
      * the portal asks for his label the usual way.
      */
-    if (req.body?.only_if_here === true) {
-      const unitId = first(orderFields["Linked Inventory Unit"]);
-      const unit = unitId
-        ? await airtable(AIRTABLE_INVENTORY_UNITS_TABLE).find(unitId).catch(() => null)
-        : null;
+    const unitId = first(orderFields["Linked Inventory Unit"]);
+    const unit = unitId
+      ? await airtable(AIRTABLE_INVENTORY_UNITS_TABLE).find(unitId).catch(() => null)
+      : null;
 
-      const here = arrivedAtWarehouse(orderRecord) || (unit ? await isWarehouseItem(unit) : false);
+    const here = arrivedAtWarehouse(orderRecord) || (unit ? await isWarehouseItem(unit) : false);
 
-      if (!here) {
-        return res.status(200).json({ ok: false, not_here: true, order_id: orderId });
-      }
+    if (req.body?.only_if_here === true && !here) {
+      return res.status(200).json({ ok: false, not_here: true, order_id: orderId });
     }
 
-    const { carrier, shopifyFulfillment } = await createContractStoreLabel({ orderRecord, merchantFields });
+    /*
+     * A pair that belongs in a box which already has its label: the same
+     * label, and the shop told this item travels on it too. For a pair left
+     * out of a parcel, without buying a second label.
+     */
+    const joinId = asText(req.body?.join_parcel_of);
+
+    if (joinId) {
+      const lead = await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).find(joinId);
+      const lf = lead.fields || {};
+      const tracking = asText(lf["Tracking Number"]);
+      const labelUrl = asText(lf["Shipping Label URL (Permanent)"]);
+
+      if (!tracking || !labelUrl) throw new Error(`${asText(lf["Order ID"]) || joinId} has no label to join`);
+      if (asText(lf["Shopify Order ID"]) !== asText(orderFields["Shopify Order ID"])) {
+        throw new Error(`${orderId} is not in the same shop order as ${asText(lf["Order ID"]) || joinId}`);
+      }
+
+      await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(recordId, {
+        "Fulfillment Status": asText(lf["Fulfillment Status"]) || "Requested Label",
+        "Tracking Number": tracking,
+        "Shipping Carrier": asText(lf["Shipping Carrier"]),
+        "Shipping Label": [{ url: labelUrl, filename: `${sanitizeFileName(asText(lf["Order ID"]) || joinId)}.pdf` }],
+        "Shipping Label URL (Permanent)": labelUrl,
+        "Label Error Message": null,
+        "Label Sent To Discord?": true
+      });
+
+      const shopify = (asText(merchantFields["Shopify Fulfillment Mode"]) || "None") === "None"
+        ? null
+        : await fulfillShopifyOrderWithTracking({
+            shopDomain: asText(merchantFields["Shopify Store URL"]).replace(/^https?:\/\//, "").replace(/\/$/, ""),
+            accessToken: asText(merchantFields["Shopify Token"]),
+            shopifyOrderId: asText(orderFields["Shopify Order ID"]),
+            variantIds: [orderFields["Shopify Variant ID"]],
+            trackingNumber: tracking,
+            trackingUrl: asText(lf["Tracking URL"]),
+            carrier: asText(lf["Shipping Carrier"])
+          }).catch((error) => ({ error: error.message }));
+
+      return res.status(200).json({ ok: true, order_id: orderId, joined: asText(lf["Order ID"]) || joinId, tracking, shopify });
+    }
+
+    // His own pairs leave from his address together; one on our table does not wait for them.
+    const { carrier, shopifyFulfillment } = await createContractStoreLabel({ orderRecord, merchantFields, bundle: !here });
 
     return res.status(200).json({ ok: true, order_id: orderId, carrier, shopify: shopifyFulfillment });
   } catch (error) {
