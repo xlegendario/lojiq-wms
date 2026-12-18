@@ -2675,6 +2675,21 @@ async function createContractStoreLabel({ orderRecord, merchantFields, fromCount
     pdfBuffer: label.pdfBuffer
   });
 
+  // The same label on the rest of the box; the one embed names them all.
+  // Written before the row itself, so the automation never posts it alone.
+  for (const row of siblings) {
+    await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(row.id, {
+      "Fulfillment Status": "Requested Label",
+      "Tracking Number": sendcloud.trackingNumber,
+      "Shipping Carrier": carrier,
+      "Shipping Label": [{ url: uploadedPdfUrl, filename: `${sanitizeFileName(orderId)}.pdf` }],
+      "Shipping Label URL (Permanent)": uploadedPdfUrl,
+      "Label Error Message": null,
+      "Label Sent To Discord?": true,
+      ...label.fields
+    });
+  }
+
   await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(orderRecord.id, {
     // A replaced label leaves the order where it was.
     ...(replaceTracking ? {} : { "Fulfillment Status": "Requested Label" }),
@@ -2691,20 +2706,6 @@ async function createContractStoreLabel({ orderRecord, merchantFields, fromCount
     "Label Error Message": null,
     ...label.fields
   });
-
-  // The same label on the rest of the box; the one embed names them all.
-  for (const row of siblings) {
-    await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(row.id, {
-      "Fulfillment Status": "Requested Label",
-      "Tracking Number": sendcloud.trackingNumber,
-      "Shipping Carrier": carrier,
-      "Shipping Label": [{ url: uploadedPdfUrl, filename: `${sanitizeFileName(orderId)}.pdf` }],
-      "Shipping Label URL (Permanent)": uploadedPdfUrl,
-      "Label Error Message": null,
-      "Label Sent To Discord?": true,
-      ...label.fields
-    });
-  }
 
   // Told after the record says Requested Label - see /api/request-label.
   let shopifyFulfillment = null;
@@ -3380,10 +3381,9 @@ async function updateUnfulfilledOrderManualLabel({
     ...label.fields
   };
 
-  await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(recordId, labelFields);
-
   /*
-    The other pairs in the same box get the same label.
+    The other pairs in the same box get the same label - before the row
+    itself, so the automation never posts it while they are still bare.
 
     Marked as told already: the row this label came in on is the one the
     automation posts, and that one embed names every pair on the tracking
@@ -3395,6 +3395,8 @@ async function updateUnfulfilledOrderManualLabel({
       "Label Sent To Discord?": true
     });
   }
+
+  await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(recordId, labelFields);
 
   return uploadedPdfUrl;
 }
