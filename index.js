@@ -7294,15 +7294,11 @@ app.post("/api/contract-store-label", async (req, res) => {
     }
 
     /*
-     * Only when the pair is really here.
+     * Here or not decides where the parcel leaves from.
      *
-     * The portal's Request Label button asks this for every contract-store
-     * order, and this side knows who keeps stock here - the same rule
-     * Receive Pairs and the parcel scan go by. A Vinted pair (SE-00467)
-     * was on the shelf, but the portal only knew "Own Stock?", so ORD-034022
-     * got a Discord request UNION never answers (03-12-2026). A consignor's
-     * pair still leaving from his own address is answered "not here", and
-     * the portal asks for his label the usual way.
+     * This side knows who keeps stock here - the same rule Receive Pairs and
+     * the parcel scan go by. A Vinted pair (SE-00467) is on our shelf though
+     * the portal only knows "Own Stock?" (ORD-034022, 03-12-2026).
      */
     const unitId = first(orderFields["Linked Inventory Unit"]);
     const unit = unitId
@@ -7311,9 +7307,14 @@ app.post("/api/contract-store-label", async (req, res) => {
 
     const here = arrivedAtWarehouse(orderRecord) || (unit ? await isWarehouseItem(unit) : false);
 
-    if (req.body?.only_if_here === true && !here) {
-      return res.status(200).json({ ok: false, not_here: true, order_id: orderId });
-    }
+    /*
+     * Every label of a Labels On Contract store is on our contract, also for
+     * a consignor shipping from home (Dario, 18-12-2026). only_if_here is no
+     * longer honoured: Mikail asked a label for UNION #1070 and got a Discord
+     * request nobody answers instead. Not here means it leaves from his
+     * address, so the courier is picked for his country.
+     */
+    const fromCountry = here ? "NL" : await getSellerCountryCodeFromOrderFields(orderFields);
 
     /*
      * A pair that belongs in a box which already has its label: the same
@@ -7359,7 +7360,7 @@ app.post("/api/contract-store-label", async (req, res) => {
     }
 
     // His own pairs leave from his address together; one on our table does not wait for them.
-    const { carrier, shopifyFulfillment } = await createContractStoreLabel({ orderRecord, merchantFields, bundle: !here });
+    const { carrier, shopifyFulfillment } = await createContractStoreLabel({ orderRecord, merchantFields, fromCountry, bundle: !here });
 
     return res.status(200).json({ ok: true, order_id: orderId, carrier, shopify: shopifyFulfillment });
   } catch (error) {
