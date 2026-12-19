@@ -10,6 +10,7 @@ import { putSenderOnUpsLabel, renderPages, senderLines } from "./src/labelSender
 import { createInboundBatchLabels, sellerReturnAddress, warehouseReturnAddress } from "./src/inboundBatch.js";
 import { labelState, matchExpectedPairs, returnPairRow, sortExpectedPairs } from "./src/expectedPairs.js";
 import { createParcelQueue, parcelKey } from "./parcelQueue.js";
+import { findOpenParcel } from "./openParcel.js";
 
 dotenv.config();
 
@@ -6460,6 +6461,56 @@ async function ordersOnTracking(trackingNumber, excludeRecordId = "") {
   return rows.filter((row) => row.id !== excludeRecordId);
 }
 
+/*
+ * Puts a pair on the label of another order's box. `tell` leaves it to the
+ * automation on untold labels to post the embed, which names the whole box.
+ */
+async function putOnParcelLabel({ recordId, lead, tell }) {
+  const lf = lead.fields || {};
+  const leadOrderId = asText(lf["Order ID"]) || lead.id;
+  const labelUrl = asText(lf["Shipping Label URL (Permanent)"]);
+
+  await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(recordId, {
+    "Fulfillment Status": asText(lf["Fulfillment Status"]) || "Requested Label",
+    "Tracking Number": asText(lf["Tracking Number"]),
+    "Shipping Carrier": asText(lf["Shipping Carrier"]) || null,
+    "Shipping Label": [{ url: labelUrl, filename: `${sanitizeFileName(leadOrderId)}.pdf` }],
+    "Shipping Label URL (Permanent)": labelUrl,
+    "Label Error Message": null,
+    ...(tell ? {} : { "Label Sent To Discord?": true })
+  });
+
+  return leadOrderId;
+}
+
+/* The box this consignor has open for the same order - see openParcel.js. */
+async function openParcelFor({ orderRecord, orderFields }) {
+  const orderNumber = asText(orderFields["Shopify Order Number"]);
+
+  if (!orderNumber || !first(orderFields["Linked Seller ID"])) return null;
+
+  try {
+    const rows = await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE)
+      .select({ filterByFormula: `{Shopify Order Number} = '${escapeFormulaValue(orderNumber)}'`, pageSize: 50 })
+      .firstPage();
+
+    return await findOpenParcel({
+      orderId: orderRecord.id,
+      orderFields,
+      rows,
+      isOpen: async (unitId) => {
+        const unit = await airtable(AIRTABLE_INVENTORY_UNITS_TABLE).find(unitId);
+
+        return !unit.fields?.["Label Printed At"] && !(await isWarehouseItem(unit));
+      }
+    });
+  } catch (error) {
+    // A label of its own still ships the pair; no label does not.
+    console.error(`Could not look for an open box for ${orderNumber}:`, error.message);
+    return null;
+  }
+}
+
 async function parcelSiblingOrders({ orderRecord, orderFields, toWarehouse = false }) {
   const orderNumber = asText(orderFields["Shopify Order Number"]);
   const sellerRecordId = first(orderFields["Linked Seller ID"]);
@@ -6626,6 +6677,24 @@ async function createMarketplaceLabel({
     Found before the carrier is picked, because the weight depends on it and
     the weight decides the price of the label we are about to buy.
   */
+  // Accepted after the rest of its box got a label: into that box.
+  const lead = takeIn || toWarehouse || dry ? null : await openParcelFor({ orderRecord, orderFields });
+
+  if (lead) {
+    const joined = await putOnParcelLabel({ recordId: orderRecord.id, lead, tell: true });
+    const tracking = asText(lead.fields["Tracking Number"]);
+
+    console.log(`${orderId}: into the box of ${joined}, label ${tracking}`);
+
+    return {
+      ok: true,
+      message: `${orderId} goes in the same box as ${joined}. One label, tracking ${tracking}.`,
+      carrier: asText(lead.fields["Shipping Carrier"]) || null,
+      tracking_number: tracking,
+      label_url: asText(lead.fields["Shipping Label URL (Permanent)"])
+    };
+  }
+
   const siblings = takeIn ? [] : await parcelSiblingOrders({ orderRecord, orderFields, toWarehouse });
 
   const parcel = [
@@ -6882,6 +6951,8 @@ async function createMarketplaceLabel({
         "Shipping Label": [
           { url: uploadedPdfUrl, filename: `${sanitizeFileName(orderId)}.pdf` }
         ],
+        // Where a pair accepted later finds the label of its box.
+        "Shipping Label URL (Permanent)": uploadedPdfUrl,
         /*
           FIXED - the consignor got the same label twice.
 
@@ -7355,26 +7426,23 @@ app.post("/api/contract-store-label", oneParcelAtATime(async (req, res) => {
      */
     const joinId = asText(req.body?.join_parcel_of);
 
-    if (joinId) {
-      const lead = await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).find(joinId);
+    // Asked for by hand, or found: a pair accepted after the rest of its box
+    // got a label goes into that box while the label is still unopened.
+    const lead = joinId
+      ? await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).find(joinId)
+      : here ? null : await openParcelFor({ orderRecord, orderFields });
+
+    if (lead) {
       const lf = lead.fields || {};
       const tracking = asText(lf["Tracking Number"]);
-      const labelUrl = asText(lf["Shipping Label URL (Permanent)"]);
 
-      if (!tracking || !labelUrl) throw new Error(`${asText(lf["Order ID"]) || joinId} has no label to join`);
+      if (!tracking || !asText(lf["Shipping Label URL (Permanent)"])) throw new Error(`${asText(lf["Order ID"]) || lead.id} has no label to join`);
       if (asText(lf["Shopify Order ID"]) !== asText(orderFields["Shopify Order ID"])) {
-        throw new Error(`${orderId} is not in the same shop order as ${asText(lf["Order ID"]) || joinId}`);
+        throw new Error(`${orderId} is not in the same shop order as ${asText(lf["Order ID"]) || lead.id}`);
       }
 
-      await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).update(recordId, {
-        "Fulfillment Status": asText(lf["Fulfillment Status"]) || "Requested Label",
-        "Tracking Number": tracking,
-        "Shipping Carrier": asText(lf["Shipping Carrier"]),
-        "Shipping Label": [{ url: labelUrl, filename: `${sanitizeFileName(asText(lf["Order ID"]) || joinId)}.pdf` }],
-        "Shipping Label URL (Permanent)": labelUrl,
-        "Label Error Message": null,
-        "Label Sent To Discord?": true
-      });
+      const joined = await putOnParcelLabel({ recordId, lead, tell: !joinId });
+      console.log(`${orderId}: into the box of ${joined}, label ${tracking}`);
 
       const shopify = (asText(merchantFields["Shopify Fulfillment Mode"]) || "None") === "None"
         ? null
@@ -7388,7 +7456,7 @@ app.post("/api/contract-store-label", oneParcelAtATime(async (req, res) => {
             carrier: asText(lf["Shipping Carrier"])
           }).catch((error) => ({ error: error.message }));
 
-      return res.status(200).json({ ok: true, order_id: orderId, joined: asText(lf["Order ID"]) || joinId, tracking, shopify });
+      return res.status(200).json({ ok: true, order_id: orderId, carrier: asText(lf["Shipping Carrier"]) || null, joined, tracking, shopify });
     }
 
     // His own pairs leave from his address together; one on our table does not wait for them.
