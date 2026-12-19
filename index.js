@@ -8631,6 +8631,35 @@ app.post("/send-label-void-to-channel", async (req, res) => {
   }
 });
 
+/*
+ * Cancel a label that no order carries any more: the second one of a box
+ * (UNION #1073, 18-12-2026), or one whose pair moved to another parcel.
+ * Refuses as long as an order still has the number.
+ */
+app.post("/api/internal/label/cancel-unused", async (req, res) => {
+  if (!serviceCallAllowed(req)) return res.status(401).json({ error: "Not allowed" });
+
+  const tracking = asText(req.body?.tracking_number);
+
+  if (!/^[A-Za-z0-9]{8,40}$/.test(tracking)) return res.status(400).json({ error: "Missing or invalid tracking_number" });
+
+  try {
+    // Not ordersOnTracking: that answers "none" when the lookup fails.
+    const using = await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE)
+      .select({ fields: ["Order ID"], filterByFormula: `TRIM({Tracking Number} & '') = '${escapeFormulaValue(tracking)}'`, maxRecords: 5 })
+      .all();
+
+    if (using.length) {
+      return res.status(409).json({ error: `Still the label of ${using.map((row) => asText(row.fields?.["Order ID"]) || row.id).join(", ")}` });
+    }
+
+    return res.json({ ok: true, sendcloud: await cancelSendcloudLabel(tracking) });
+  } catch (error) {
+    console.error(`cancel-unused ${tracking} failed:`, error.message);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
 app.post("/api/internal/order-decision", async (req, res) => {
   try {
     if (!serviceCallAllowed(req)) return res.status(401).json({ error: "Not allowed" });
