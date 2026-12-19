@@ -9,6 +9,7 @@ import returnsRouter from "./src/routes/returns.js";
 import { putSenderOnUpsLabel, renderPages, senderLines } from "./src/labelSender.js";
 import { createInboundBatchLabels, sellerReturnAddress, warehouseReturnAddress } from "./src/inboundBatch.js";
 import { labelState, matchExpectedPairs, returnPairRow, sortExpectedPairs } from "./src/expectedPairs.js";
+import { createParcelQueue, parcelKey } from "./parcelQueue.js";
 
 dotenv.config();
 
@@ -5194,7 +5195,38 @@ app.get("/api/label-sender/status", async (req, res) => {
   }
 });
 
-app.post("/api/label-request-submit", async (req, res) => {
+/*
+ * Wraps a route that makes or stores a label: requests for pairs of the same
+ * box run one after the other - see parcelQueue.js. The route reads its order
+ * again when its turn comes, so it sees the label the one before it made.
+ */
+const inParcelQueue = createParcelQueue();
+
+function oneParcelAtATime(handler) {
+  return async (req, res) => {
+    const recordId = asText(req.body?.record_id);
+    let key = "";
+
+    if (/^rec[A-Za-z0-9]{14}$/.test(recordId)) {
+      const record = await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE).find(recordId).catch(() => null);
+      const marketplace = asText(record?.fields?.["Marketplace"]).toLowerCase();
+
+      // A claimed marketplace deal goes to the portal, which comes back here
+      // with the label while this request is still open. Waiting on ourselves.
+      const viaPortal =
+        req.path === "/api/request-label" &&
+        asText(req.body?.source) !== "marketplace" &&
+        marketplace &&
+        marketplace !== "bol";
+
+      key = viaPortal ? "" : parcelKey(record?.fields);
+    }
+
+    return inParcelQueue(key, () => handler(req, res));
+  };
+}
+
+app.post("/api/label-request-submit", oneParcelAtATime(async (req, res) => {
   // Read by the catch below, which must not write onto a record that
   // is not in this table. Set before anything can throw.
   let isMemberWtbRequest = asText(req.body?.type) === "member_wtb";
@@ -5317,7 +5349,7 @@ app.post("/api/label-request-submit", async (req, res) => {
       details: error.message
     });
   }
-});
+}));
 
 app.get("/api/pack-ship-outbounds", async (_req, res) => {
   try {
@@ -7257,7 +7289,7 @@ app.post("/api/inbound-batch/check", async (req, res) => {
   }
 });
 
-app.post("/api/contract-store-label", async (req, res) => {
+app.post("/api/contract-store-label", oneParcelAtATime(async (req, res) => {
   if (!serviceCallAllowed(req)) {
     return res.status(401).json({ error: "Not allowed" });
   }
@@ -7368,7 +7400,7 @@ app.post("/api/contract-store-label", async (req, res) => {
     await markUnfulfilledOrderLabelError(recordId, error.message).catch(() => {});
     return res.status(500).json({ error: error.message });
   }
-});
+}));
 
 /*
  * A contract label that has to be made again from another country.
@@ -7667,7 +7699,7 @@ app.post("/api/internal/turum/tracking", async (req, res) => {
   }
 });
 
-app.post("/api/request-label", async (req, res) => {
+app.post("/api/request-label", oneParcelAtATime(async (req, res) => {
   try {
     const source = asText(req.body?.source);
     const recordId = asText(req.body?.record_id);
@@ -8085,7 +8117,7 @@ app.post("/api/request-label", async (req, res) => {
       details: error.message
     });
   }
-});
+}));
 
 /*
  * Where an order's label goes: the claimed channel, the WTB channel, the
