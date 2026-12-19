@@ -115,6 +115,35 @@
       color: var(--muted);
     }
 
+    .also { margin-top: 4px; }
+    .also[hidden] { display: none; }
+
+    .also-item {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 12px 14px;
+      margin-top: 8px;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      background: var(--panel-2);
+      font-size: 15px;
+      cursor: pointer;
+    }
+
+    .also-item input {
+      width: 18px;
+      height: 18px;
+      flex: 0 0 18px;
+      accent-color: var(--primary);
+    }
+
+    .also-meta {
+      color: var(--muted);
+      font-size: 13px;
+      margin-top: 3px;
+    }
+
     .actions {
       margin-top: 20px;
       display: flex;
@@ -273,6 +302,14 @@
         </div>
       </div>
 
+      <div id="alsoBlock" class="also" hidden>
+        <div class="field-label">Does this label also cover other items?</div>
+        <div class="also-meta">
+          These items ship from the same sender and still need a label. Tick the ones that go in the same box.
+        </div>
+        <div id="alsoList"></div>
+      </div>
+
       <div class="actions">
         <button id="submitBtn" class="button">Submit Label</button>
       </div>
@@ -387,6 +424,25 @@
       productNameValue.textContent = order.product_name || "—";
       sizeValue.textContent = order.size || "—";
       trackingNumberInput.value = order.tracking_number || "";
+
+      const also = data.also_open || [];
+      document.getElementById("alsoBlock").hidden = !also.length;
+      document.getElementById("alsoList").innerHTML = also
+        .map((item) => `
+          <label class="also-item">
+            <input type="checkbox" value="${escapeHtml(item.record_id)}" />
+            <span>
+              ${escapeHtml(item.product_name || item.sku || item.order_id)}
+              <div class="also-meta">
+                ${escapeHtml(
+                  [item.shopify_order_number, item.sku, item.size && `Size ${item.size}`, item.order_id]
+                    .filter(Boolean)
+                    .join(" · ")
+                )}
+              </div>
+            </span>
+          </label>`)
+        .join("");
     }
 
     async function submitLabel() {
@@ -430,7 +486,8 @@
             file_name: file.name,
             file_type: file.type,
             file_data_url: fileDataUrl,
-            type: resolvedOrderType
+            type: resolvedOrderType,
+            also_record_ids: [...document.querySelectorAll("#alsoList input:checked")].map((box) => box.value)
           })
         });
 

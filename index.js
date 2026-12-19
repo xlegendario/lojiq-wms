@@ -11,6 +11,7 @@ import { createInboundBatchLabels, sellerReturnAddress, warehouseReturnAddress }
 import { labelState, matchExpectedPairs, returnPairRow, sortExpectedPairs } from "./src/expectedPairs.js";
 import { createParcelQueue, parcelKey } from "./parcelQueue.js";
 import { findOpenParcel } from "./openParcel.js";
+import { labelCanAlsoCover, sameConsignor } from "./sharedLabel.js";
 
 dotenv.config();
 
@@ -5129,6 +5130,17 @@ app.post("/api/receive-parcel", async (req, res) => {
   }
 });
 
+/* The other open requests one label of this store may cover - sharedLabel.js. */
+async function otherOpenLabelRequests(record) {
+  if (asText(record.fields?.["Marketplace"]) || !first(record.fields?.["Linked Seller ID"])) return [];
+
+  const rows = await airtable(AIRTABLE_UNFULFILLED_ORDERS_LOG_TABLE)
+    .select({ filterByFormula: "AND({Fulfillment Status} = 'Requested Label', {Tracking Number} = '')" })
+    .all();
+
+  return labelCanAlsoCover(record, rows);
+}
+
 app.get("/api/label-request-order/:recordId", async (req, res) => {
   try {
     const recordId = asText(req.params?.recordId);
@@ -5157,9 +5169,23 @@ app.get("/api/label-request-order/:recordId", async (req, res) => {
     const record = await getUnfulfilledOrderRecordById(recordId);
     const fields = record.fields || {};
 
+    // Nothing to offer is how the page always was, so a failed look is that.
+    const others = await otherOpenLabelRequests(record).catch((error) => {
+      console.error(`Could not look for other label requests next to ${recordId}:`, error.message);
+      return [];
+    });
+
     return res.status(200).json({
       ok: true,
       order_type: orderType,
+      also_open: others.map((row) => ({
+        record_id: row.id,
+        order_id: asText(row.fields["Order ID"]) || row.id,
+        shopify_order_number: asText(row.fields["Shopify Order Number"]),
+        product_name: asText(row.fields["Product Name"]),
+        sku: asText(row.fields["SKU"]),
+        size: asText(row.fields["Size"])
+      })),
       order: {
         record_id: record.id,
         order_id: asText(fields["Order ID"]),
@@ -5312,6 +5338,24 @@ app.post("/api/label-request-submit", oneParcelAtATime(async (req, res) => {
     const siblings = isMarketplaceLabel
       ? await parcelSiblingOrders({ orderRecord: record, orderFields: fields })
       : [];
+
+    // What the store ticked as travelling on this label too. Checked again
+    // here: one of them may have got its own label since the page was opened.
+    const ticked = isMarketplaceLabel || !Array.isArray(req.body?.also_record_ids)
+      ? []
+      : req.body.also_record_ids.map(asText).filter(Boolean);
+
+    if (ticked.length) {
+      const open = (await otherOpenLabelRequests(record)).filter((row) => ticked.includes(row.id));
+
+      if (open.length !== new Set(ticked).size) {
+        return res.status(409).json({
+          error: "One of the ticked items no longer needs a label. Please reload the page and try again."
+        });
+      }
+
+      siblings.push(...open);
+    }
 
     await updateUnfulfilledOrderManualLabel({
       recordId,
@@ -8440,7 +8484,10 @@ app.post("/send-label-to-channel", async (req, res) => {
       Only when there is more than this one: a single pair keeps the message
       it always had.
     */
-    const parcelRows = [record, ...(await ordersOnTracking(trackingNumber, record.id))];
+    const parcelRows = [
+      record,
+      ...(await ordersOnTracking(trackingNumber, record.id)).filter((row) => sameConsignor(fields, row.fields))
+    ];
     const items = parcelRows.length > 1
       ? parcelRows.map((row) => ({
           orderId: asText(row.fields?.["Order ID"]) || row.id,
